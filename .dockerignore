@@ -1,0 +1,20 @@
+# Virtual environments
+.venv
+# Python bytecode
+__pycache__
+*.pyc
+*.pyo
+# Test / tooling caches
+.pytest_cache
+# Version control
+.git
+.gitignore
+# Runtime workspace artifacts (analysis/, memory/, project/, REUSE_PLAN.md)
+work/
+# Environment and credential files (never bake these into the image)
+*.env
+.env
+.env.*
+*credential*
+*credentials*
+*secret*

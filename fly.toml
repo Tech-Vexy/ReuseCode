@@ -1,0 +1,46 @@
+# fly.toml — Fly.io Machines app for ReuseCode.
+#
+# Deploy:
+#   fly launch --no-deploy      # or set `app` below and run `fly deploy`
+# Change `app` to a globally-unique name before deploying.
+#
+# CREDENTIALS — never hardcode these:
+#   The GitHub Sprites Connector gateway URL is a secret and is NOT baked into
+#   the image. Provide it to the machine(s) at runtime:
+#
+#       fly secrets set REUSECODE_GITHUB_GATEWAY_URL="https://<gateway-host>"
+#
+#   Optionally, for local development only:
+#
+#       fly secrets set REUSECODE_GITHUB_TOKEN="ghp_..."
+#
+# The container's default command serves the web chat on 0.0.0.0:8080.
+
+app = "reusecode"
+primary_region = "iad"
+
+[build]
+  # Build from the Dockerfile in the repository root.
+  dockerfile = "Dockerfile"
+
+[env]
+  # Documented runtime workspace inside the machine.
+  REUSECODE_ROOT = "/work"
+
+[http_service]
+  # The container binds 0.0.0.0:8080; Fly proxies public HTTPS to this port.
+  internal_port = 8080
+  force_https = true
+  # Scale to zero when idle and start on demand.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  # Health check on the web chat root.
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/"
