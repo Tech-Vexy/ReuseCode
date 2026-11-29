@@ -219,6 +219,9 @@ fly deploy
 The recommended coding-agent interface is `POST /api/run`. Callers do not need
 direct access to the Sprite or GitHub.
 
+See [`HACKSGIVING_SUBMISSION.md`](HACKSGIVING_SUBMISSION.md) for a focused demo
+flow, API example, project description, and submission checklist.
+
 ### One-command deploy & run
 
 For local development of the controller CLI, set a Sprites token
