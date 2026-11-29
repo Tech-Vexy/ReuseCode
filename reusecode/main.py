@@ -194,6 +194,99 @@ async def _run_sprite_pipeline(idea: str, *, implement: bool) -> RunReport:
         await client.aclose()
 
 
+async def _run_sprite_agent(message: str, message_history: str = "") -> dict:
+    """Run one Gemini coding-agent turn inside the configured Sprite."""
+    from .sprites import SpritesError
+
+    settings = Settings.from_env()
+    gemini_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+    if not gemini_key:
+        raise SpritesError("Gemini is not configured. Add GOOGLE_API_KEY as a Fly Machine secret.")
+
+    client = _sprites_client()
+    try:
+        await client.ensure_sprite(settings.sprite_name)
+        pushed = await client.push_directory(settings.sprite_name, _project_root(), settings.sprite_remote_dir)
+        if not pushed.ok:
+            raise SpritesError(
+                f"could not sync ReuseCode to Sprite {settings.sprite_name}: {pushed.stderr or pushed.raw}"
+            )
+
+        remote = settings.sprite_remote_dir
+        script = (
+            f"cd -- {shlex.quote(remote)} && "
+            "if ! command -v uv >/dev/null 2>&1; then "
+            "pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
+            'export PATH="$HOME/.local/bin:$PATH" && '
+            "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
+            "uv pip install --python .venv/bin/python -q -e '.[agent,dev]' && "
+            ".venv/bin/reusecode agent-chat"
+        )
+        result = await client.exec(
+            settings.sprite_name,
+            ["bash", "-c", script],
+            env={
+                "GOOGLE_API_KEY": gemini_key,
+                "REUSECODE_MODEL": settings.agent_model or settings.model_name,
+                "REUSECODE_CHAT_REQUEST": json.dumps(
+                    {"message": message, "message_history": message_history}, separators=(",", ":")
+                ),
+                "REUSECODE_ROOT": "/work",
+                "REUSECODE_OFFLINE": "0",
+            },
+            timeout=1800,
+        )
+        if not result.ok:
+            reason = "Sprite agent timed out" if result.timed_out else (result.stderr or result.stdout)
+            raise SpritesError(f"Gemini agent failed inside Sprite {settings.sprite_name}: {reason[-2000:]}")
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise SpritesError(f"Sprite returned an invalid agent response: {result.stdout[-1200:]}") from exc
+    finally:
+        await client.aclose()
+
+
+def _cmd_agent_chat(_args: argparse.Namespace) -> int:
+    """Run a Gemini-powered, multi-turn coding-agent session inside a Sprite."""
+    from .agent import ReuseCodeAgent, build_agent
+    from .sprites import SpritesError
+
+    request = json.loads(os.environ.get("REUSECODE_CHAT_REQUEST", "{}"))
+    message = str(request.get("message", "")).strip()
+    if not message:
+        raise SpritesError("chat message is required")
+    if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
+        raise SpritesError("GOOGLE_API_KEY is required for the Gemini coding agent")
+
+    async def _run() -> dict:
+        from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+        deps = ReuseCodeAgent()
+        try:
+            history_json = request.get("message_history", "")
+            history = ModelMessagesTypeAdapter.validate_json(history_json) if history_json else None
+            agent = build_agent()
+            result = await agent.run(message, deps=deps, message_history=history)
+            tool_calls: list[str] = []
+            for model_message in result.new_messages():
+                for part in model_message.parts:
+                    if getattr(part, "part_kind", "") == "tool-call":
+                        name = getattr(part, "tool_name", "")
+                        if name and name not in tool_calls:
+                            tool_calls.append(name)
+            return {
+                "response": str(result.output),
+                "message_history": result.all_messages_json().decode("utf-8"),
+                "tool_calls": tool_calls,
+            }
+        finally:
+            await deps.aclose()
+
+    print(json.dumps(asyncio.run(_run())))
+    return 0
+
+
 def _serve_deterministic(host: str, port: int) -> int:
     """Serve the browser chat and authenticated JSON API over the pipeline."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -221,14 +314,22 @@ def _serve_deterministic(host: str, port: int) -> int:
                 self._send(404, b"not found", "text/plain")
                 return
 
-            api_token = os.environ.get("REUSECODE_API_TOKEN", "")
-            if not api_token:
-                self._send(503, b'{"error":"REUSECODE_API_TOKEN is not configured"}', "application/json")
-                return
             supplied = self.headers.get("Authorization", "")
-            if not supplied.startswith("Bearer ") or not hmac.compare_digest(
-                supplied[7:], api_token
-            ):
+            api_token = os.environ.get("REUSECODE_API_TOKEN", "")
+            bearer_ok = bool(
+                api_token
+                and supplied.startswith("Bearer ")
+                and hmac.compare_digest(supplied[7:], api_token)
+            )
+            origin = self.headers.get("Origin", "")
+            host = self.headers.get("Host", "")
+            same_origin_browser = (
+                self.path == "/api/chat"
+                and bool(host)
+                and origin in {f"https://{host}", f"http://{host}"}
+                and self.headers.get("Sec-Fetch-Site") == "same-origin"
+            )
+            if not bearer_ok and not same_origin_browser:
                 self._send(401, b'{"error":"valid bearer token required"}', "application/json")
                 return
 
@@ -248,12 +349,13 @@ def _serve_deterministic(host: str, port: int) -> int:
             if not isinstance(payload, dict):
                 self._send(400, b'{"error":"request body must be a JSON object"}', "application/json")
                 return
-            idea = str(payload.get("idea", "")).strip()
-            if not idea:
-                self._send(400, b'{"error":"idea is required"}', "application/json")
+            message = str(payload.get("message", payload.get("idea", ""))).strip()
+            if not message:
+                self._send(400, b'{"error":"message is required"}', "application/json")
                 return
 
             if self.path == "/api/run":
+                idea = message
                 implement = payload.get("implement", False)
                 if not isinstance(implement, bool):
                     self._send(400, b'{"error":"implement must be a boolean"}', "application/json")
@@ -272,9 +374,14 @@ def _serve_deterministic(host: str, port: int) -> int:
                     self._send(status, body, "application/json; charset=utf-8")
                 return
 
-            # Stream Server-Sent Events so the UI shows each pipeline stage
-            # (connector -> discovery -> inspect -> evaluate -> verdict ->
-            # implement) live instead of a single blocking request.
+            history = payload.get("message_history", "")
+            if not isinstance(history, str) or len(history) > 900_000:
+                self._send(400, b'{"error":"message_history must be a string under 900000 characters"}', "application/json")
+                return
+
+            # The browser chat is a real multi-turn Gemini agent. Gemini and
+            # all coding tools run inside the Sprite; Fly keeps the API key in
+            # its machine secret store and forwards it only for this invocation.
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -292,11 +399,25 @@ def _serve_deterministic(host: str, port: int) -> int:
                 _sse({"stage": stage, "message": message})
 
             try:
-                emit("sprite", "syncing ReuseCode to the Sprite and running research")
-                report = asyncio.run(
-                    _run_sprite_pipeline(idea, implement=bool(payload.get("implement", True)))
-                )
-                _sse({"stage": "done", "summary": format_report(report), "plan_path": report.plan_path})
+                emit("sprite", "Starting the Gemini coding agent inside your Sprite")
+                from threading import Event, Thread
+
+                heartbeat_stop = Event()
+
+                def heartbeat() -> None:
+                    while not heartbeat_stop.wait(15):
+                        _sse({"stage": "heartbeat"})
+
+                heartbeat_thread = Thread(target=heartbeat, daemon=True)
+                heartbeat_thread.start()
+                try:
+                    result = asyncio.run(_run_sprite_agent(message, history))
+                finally:
+                    heartbeat_stop.set()
+                    heartbeat_thread.join(timeout=1)
+                for tool in result.get("tool_calls", []):
+                    emit("tool", tool)
+                _sse({"stage": "done", **result})
             except Exception as exc:  # surface pipeline failures to the UI
                 _sse({"stage": "error", "message": str(exc)})
 
@@ -503,76 +624,54 @@ _CHAT_PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>ReuseCode</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="theme-color" content="#111318" />
+<title>ReuseCode — reuse-first coding agent</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; padding: 2rem; max-width: 60rem; margin-inline: auto; }
-  h1 { font-size: 1.4rem; }
-  textarea { width: 100%; min-height: 4.5rem; padding: .6rem; font: inherit; }
-  input { width: 100%; padding: .6rem; font: inherit; margin: .5rem 0; }
-  button { margin-top: .6rem; padding: .5rem 1rem; font: inherit; cursor: pointer; }
-  pre { white-space: pre-wrap; background: rgba(127,127,127,.12); padding: 1rem; border-radius: .5rem; max-height: 70vh; overflow: auto; }
-  .muted { opacity: .7; font-size: .9rem; }
+  :root{color-scheme:dark;--bg:#111318;--panel:#191c23;--line:#292d37;--muted:#9ca3b4;--text:#eef0f6;--accent:#b7f36b;--accent-ink:#17200d;--blue:#9bbcff}
+  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+  .layout{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:22px 16px;background:#15171d;display:flex;flex-direction:column;gap:22px}
+  .brand{display:flex;align-items:center;gap:11px;padding:3px 7px;font-weight:700;letter-spacing:-.03em;font-size:17px}.mark{width:28px;height:28px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:900}
+  .new{background:#22262f;border:1px solid #353a46;color:var(--text);border-radius:10px;padding:11px 12px;text-align:left;font:inherit;cursor:pointer}.new:hover,.suggestion:hover{border-color:#596174;background:#20232b}
+  .side-label{padding:0 8px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.12em}.side-note{margin-top:auto;color:var(--muted);font-size:12px;padding:0 8px}
+  main{min-width:0;display:flex;flex-direction:column;min-height:100vh}.top{height:66px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 clamp(18px,4vw,54px)}.top-title{font-weight:600}.status{font-size:12px;color:#c8e7a1;display:flex;gap:8px;align-items:center}.dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px #b7f36680}
+  .conversation{width:min(860px,100%);margin:0 auto;flex:1;padding:32px 28px 24px;display:flex;flex-direction:column}.welcome{margin:auto 0;text-align:center;padding:40px 0 28px}.eyebrow{color:var(--accent);font-size:12px;font-weight:650;letter-spacing:.13em;text-transform:uppercase}.welcome h1{font-size:clamp(30px,5vw,46px);line-height:1.1;letter-spacing:-.055em;margin:14px 0 12px}.welcome p{color:var(--muted);max-width:560px;margin:0 auto 27px}.suggestions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;max-width:680px;margin:0 auto}.suggestion{border:1px solid var(--line);background:#171a20;color:#dfe3ec;border-radius:12px;text-align:left;padding:13px 15px;font:13px/1.45 inherit;cursor:pointer}
+  #messages{display:flex;flex-direction:column;gap:22px;padding:8px 0 24px}.message{max-width:100%;display:flex;gap:12px;align-items:flex-start}.message.user{align-self:flex-end;max-width:min(78%,680px);background:#252a34;border:1px solid #333946;border-radius:17px 17px 4px 17px;padding:12px 15px}.avatar{flex:0 0 28px;height:28px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-size:12px;font-weight:800}.bubble{min-width:0;flex:1;padding:3px 0;white-space:pre-wrap;overflow-wrap:anywhere}.agent-name{font-size:12px;color:var(--muted);margin:0 0 5px}.activity{font-size:12px;color:var(--muted);margin-top:9px;display:flex;flex-wrap:wrap;gap:6px}.chip{border:1px solid var(--line);border-radius:99px;padding:2px 8px;color:#c0c6d3}.error{color:#ffaaa5}
+  .composer-wrap{position:sticky;bottom:0;background:linear-gradient(transparent,var(--bg) 18%);padding:20px 0 10px}.composer{background:#1b1e25;border:1px solid #383d49;border-radius:16px;padding:10px 12px 9px;box-shadow:0 10px 35px #0003}.composer:focus-within{border-color:#69784f}.composer textarea{display:block;width:100%;resize:vertical;min-height:56px;max-height:220px;border:0;outline:0;background:transparent;color:var(--text);font:inherit;padding:7px 7px}.composer textarea::placeholder{color:#777f8f}.compose-foot{display:flex;align-items:center;justify-content:space-between;padding:2px 3px 0 7px;color:var(--muted);font-size:11px}.send{border:0;border-radius:9px;background:var(--accent);color:var(--accent-ink);font:700 13px inherit;padding:8px 14px;cursor:pointer}.send:disabled{opacity:.55;cursor:wait}.footer-note{text-align:center;color:#767e8c;font-size:11px;padding:4px 0 6px}
+  @media(max-width:720px){.layout{grid-template-columns:1fr}aside{display:none}.conversation{padding:22px 16px 16px}.top{padding:0 18px}.suggestions{grid-template-columns:1fr}.message.user{max-width:90%}.welcome{padding-top:22px}}
 </style>
 </head>
 <body>
-  <h1>ReuseCode</h1>
-  <p class="muted">Discover before you generate. Describe a software idea and ReuseCode will search for existing
-  implementations, evaluate them with evidence, and recommend USE / FORK / COMBINE / BUILD.</p>
-  <input id="token" type="password" autocomplete="off" placeholder="API bearer token" />
-  <textarea id="idea" placeholder="Offline-first school management system for a single school, built with Python and SQLite. Needs student registration, role-based access control and academic reporting."></textarea>
-  <button id="go">Find reusable software</button>
-  <pre id="out">Ready.</pre>
+<div class="layout">
+  <aside><div class="brand"><span class="mark">R</span> ReuseCode</div><button class="new" id="newChat">＋&nbsp; New chat</button><div class="side-label">Your workspace</div><div class="side-note">Research first. Build on proven code.<br><br>Gemini runs inside your Fly Sprite. GitHub access stays with the Sprite Connector.</div></aside>
+  <main><header class="top"><div class="top-title">Coding workspace</div><div class="status"><span class="dot"></span> Sprite ready&nbsp; · &nbsp;Gemini</div></header>
+    <section class="conversation"><div id="welcome" class="welcome"><div class="eyebrow">Reuse before you build</div><h1>What are we making?</h1><p>Describe the project or coding task. ReuseCode researches GitHub implementations first, explains its evidence, then works in the Sprite when you ask it to build.</p><div class="suggestions"><button class="suggestion">Find a solid Python + SQLite school management foundation, then add student enrollment and academic reports.</button><button class="suggestion">Compare open-source issue trackers for a small team. Inspect their tests, licenses, and extension points.</button></div></div>
+      <div id="messages" aria-live="polite" aria-label="Conversation"></div>
+      <div class="composer-wrap"><form id="form" class="composer"><textarea id="message" rows="2" placeholder="Ask ReuseCode to research a project or work on code…" required></textarea><div class="compose-foot"><span>Enter to send · Shift + Enter for a new line</span><button class="send" id="send" type="submit">Send&nbsp; ↗</button></div></form><div class="footer-note">Research and code execution run in an isolated Fly.io Sprite.</div></div>
+    </section>
+  </main>
+</div>
 <script>
-  const out = document.getElementById('out');
-  const btn = document.getElementById('go');
-  btn.onclick = async () => {
-    btn.disabled = true;
-    out.textContent = '';
-    const log = (line) => { out.textContent += line + '\n'; out.scrollTop = out.scrollHeight; };
-    log('Running discovery, inspection and evaluation...');
+  const messagesEl=document.getElementById('messages'), welcome=document.getElementById('welcome'), input=document.getElementById('message'), send=document.getElementById('send');
+  let transcript=JSON.parse(sessionStorage.getItem('reusecode-transcript')||'[]');
+  let messageHistory=sessionStorage.getItem('reusecode-history')||'';
+  function render(role,text,tools=[]){welcome.hidden=true;const row=document.createElement('div');row.className='message '+(role==='user'?'user':'assistant');if(role==='assistant'){const avatar=document.createElement('div');avatar.className='avatar';avatar.textContent='R';row.appendChild(avatar);const body=document.createElement('div');body.className='bubble';const name=document.createElement('div');name.className='agent-name';name.textContent='ReuseCode';body.append(name);const content=document.createElement('div');content.textContent=text;body.append(content);if(tools.length){const activity=document.createElement('div');activity.className='activity';const label=document.createElement('span');label.textContent='Sprite tools';activity.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activity.append(chip)});body.append(activity)}row.append(body)}else{row.textContent=text}messagesEl.append(row);row.scrollIntoView({behavior:'smooth',block:'end'});return row}
+  function restore(){if(transcript.length)transcript.forEach(m=>render(m.role,m.content,m.tools||[]))}
+  restore();
+  document.querySelectorAll('.suggestion').forEach(b=>b.onclick=()=>{input.value=b.textContent;input.focus()});
+  document.getElementById('newChat').onclick=()=>{transcript=[];messageHistory='';sessionStorage.removeItem('reusecode-transcript');sessionStorage.removeItem('reusecode-history');messagesEl.replaceChildren();welcome.hidden=false;input.focus()};
+  document.getElementById('form').onsubmit=async ev=>{ev.preventDefault();const text=input.value.trim();if(!text)return;input.value='';send.disabled=true;render('user',text);transcript.push({role:'user',content:text});sessionStorage.setItem('reusecode-transcript',JSON.stringify(transcript));const pending=render('assistant','Starting the Gemini agent in your Sprite…');const body=pending.querySelector('.bubble');const content=body.lastElementChild;const activities=document.createElement('div');activities.className='activity';body.append(activities);
     try {
-      const resp = await fetch('/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + document.getElementById('token').value,
-        },
-        body: JSON.stringify({ idea: document.getElementById('idea').value, implement: true }),
-      });
-      if (!resp.ok) {
-        log('Request failed (' + resp.status + '): ' + await resp.text());
-        return;
-      }
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
-          for (const line of chunk.split('\n')) {
-            if (!line.startsWith('data: ')) continue;
-            const ev = JSON.parse(line.slice(6));
-            if (ev.stage === 'done') {
-              log('\n' + (ev.summary || JSON.stringify(ev)));
-            } else if (ev.stage === 'error') {
-              log('\nError: ' + ev.message);
-            } else {
-              log(`[${ev.stage}] ${ev.message}`);
-            }
-          }
-        }
-      }
-    } catch (err) {
-      log('Error: ' + err);
-    } finally {
-      btn.disabled = false;
+      const resp=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,message_history:messageHistory})});
+      if(!resp.ok)throw new Error((await resp.text())||('HTTP '+resp.status));
+      const reader=resp.body.getReader(),dec=new TextDecoder();let buf='',tools=[];
+      for(;;){const part=await reader.read();if(part.done)break;buf+=dec.decode(part.value,{stream:true});let idx;while((idx=buf.indexOf('\n\n'))>=0){const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);for(const line of chunk.split('\n')){if(!line.startsWith('data: '))continue;const ev=JSON.parse(line.slice(6));if(ev.stage==='tool'){tools.push(ev.message);activities.replaceChildren();const label=document.createElement('span');label.textContent='Used';activities.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activities.append(chip)})}else if(ev.stage==='done'){content.textContent=ev.response||'No response returned.';messageHistory=ev.message_history||messageHistory;sessionStorage.setItem('reusecode-history',messageHistory);transcript.push({role:'assistant',content:content.textContent,tools});sessionStorage.setItem('reusecode-transcript',JSON.stringify(transcript))}else if(ev.stage==='error'){content.textContent='Error: '+ev.message;content.classList.add('error')}}}}
+    }catch(err){content.textContent='The agent could not finish this turn: '+err.message;content.classList.add('error');transcript.push({role:'assistant',content:content.textContent});sessionStorage.setItem('reusecode-transcript',JSON.stringify(transcript))}
+    finally {
+      send.disabled=false;input.focus();
     }
   };
+  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('form').requestSubmit()}});
 </script>
 </body>
 </html>
@@ -607,6 +706,9 @@ def build_parser() -> argparse.ArgumentParser:
     web.add_argument("--engine", choices=["auto", "pydantic-ai", "builtin"], default="auto")
     web.add_argument("--offline", action="store_true")
     web.set_defaults(func=_cmd_web)
+
+    agent_chat = sub.add_parser("agent-chat", help="run a Gemini coding-agent turn inside a Sprite")
+    agent_chat.set_defaults(func=_cmd_agent_chat)
 
     sprite = sub.add_parser("sprite", help="manage the Fly.io Sprite ReuseCode runs in")
     sprite_sub = sprite.add_subparsers(dest="sprite_command", required=True)

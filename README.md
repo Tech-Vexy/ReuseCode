@@ -63,24 +63,26 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 source .venv/bin/activate
 ```
 
-The activation puts the `reusecode` command on your `PATH`. Add the optional
-`.[agent]` extra during installation if you want the Pydantic AI web-chat
-engine; the normal deterministic pipeline does not need a model API key.
+The activation puts the `reusecode` command on your `PATH`. The `.[agent]` extra
+installs Pydantic AI and Google's Gemini SDK for the conversational coding agent.
 
 ### Start the web service (recommended)
 
-Open <http://localhost:8090> for the browser chat. The built-in web server also
-provides a JSON API for coding agents. Set `REUSECODE_API_TOKEN` to authenticate
-callers and `SPRITE_TOKEN` to let the service control the Sprite. Both `/api/run`
-and `/api/chat` use the Sprite for live GitHub research. `/api/run` defaults to
-plan-only mode; set `implement` to `true` to request fork-and-adapt. Enter the
-caller token in the browser UI when using chat.
+Open <http://localhost:8090> for a multi-turn coding-agent workspace. Gemini
+and its research and coding tools run inside the Sprite. The browser does not
+handle provider or Sprite API tokens. For a local web session, configure the
+Gemini and Sprite credentials in the server environment:
 
 ```bash
 export REUSECODE_API_TOKEN="$(openssl rand -hex 32)"
 export SPRITE_TOKEN="<your Sprites API token>"
+export GOOGLE_API_KEY="<your Gemini API key>"
 reusecode web --engine builtin --host 0.0.0.0 --port 8090
 ```
+
+The chat agent researches GitHub before implementation and keeps the complete
+conversation in the browser session. Ask it to compare or plan first; tell it
+when you want it to clone a selected foundation and change code.
 
 From a coding agent or another service, send:
 
@@ -91,10 +93,10 @@ curl http://localhost:8090/api/run \
   -d '{"idea":"A Python package for parsing CSV files","implement":false}'
 ```
 
-`GET /healthz` is a simple health check. Both run endpoints return `401` for a
-missing or invalid caller token and a gateway error if the Sprite cannot be
-reached or run. The browser chat streams progress over Server-Sent Events. Bind to a
-trusted network and keep both tokens private when exposing the service.
+`GET /healthz` is a simple health check. `POST /api/run` requires the caller
+bearer token and returns the deterministic research report. Browser chat uses
+same-origin requests and never receives server secrets. The chat response
+streams its tool activity over Server-Sent Events.
 
 The optional Pydantic AI web UI is available with
 `reusecode web --engine pydantic-ai` when the `.[agent]` extra is installed.
@@ -202,22 +204,28 @@ committing resources to new implementations._
 
 ## Deployment — Fly.io Machines controlling Sprites
 
-Deploy the web service to a Fly Machine. It authenticates coding-agent
-requests, then provisions or attaches to the configured Sprite and runs
-ReuseCode there. The Sprite owns research workspaces, repository clones, and
-project test runs; the GitHub connector is used from inside the Sprite.
+Deploy the web service to a Fly Machine. The browser is the coding-agent
+interface; every Gemini turn, GitHub research action, repository clone, code
+edit and test runs inside the configured Sprite. The Sprite's GitHub Connector
+is used from that Sprite.
 
-Set `REUSECODE_API_TOKEN` for coding-agent callers and `SPRITE_TOKEN` for
-Machine-to-Sprite control-plane requests. Set `REUSECODE_SPRITE_NAME` to choose
-a Sprite name other than `reusecode`.
+Set these values as Fly Machine secrets. `GOOGLE_API_KEY` is the Gemini API
+credential, and `SPRITE_TOKEN` lets the controller invoke the Sprite. Set
+`REUSECODE_API_TOKEN` only if you also want to expose the bearer-authenticated
+JSON API to external coding-agent clients. The browser page does not prompt for
+or store any API token. The default model is `google:gemini-3.8-flash`;
+`REUSECODE_MODEL` can select another Pydantic AI model identifier.
 
 ```bash
-fly secrets set REUSECODE_API_TOKEN="<long-random-caller-token>" SPRITE_TOKEN="<sprites-api-token>"
+fly secrets set GOOGLE_API_KEY="<Gemini API key>" SPRITE_TOKEN="<Sprites API token>" --app reusecode
+# Optional: authenticate external POST /api/run clients with a bearer token.
+fly secrets set REUSECODE_API_TOKEN="<long-random-caller-token>" --app reusecode
 fly deploy
 ```
 
-The recommended coding-agent interface is `POST /api/run`. Callers do not need
-direct access to the Sprite or GitHub.
+Open <https://reusecode.fly.dev/> to use the web coding agent. Its provider key
+stays in the Fly secret store and is forwarded only to the Sprite for the live
+agent invocation; GitHub authentication remains with the Sprite Connector.
 
 See [`HACKSGIVING_SUBMISSION.md`](HACKSGIVING_SUBMISSION.md) for a focused demo
 flow, API example, project description, and submission checklist.

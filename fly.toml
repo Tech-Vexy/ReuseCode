@@ -7,8 +7,10 @@
 #   fly deploy
 # Change `app` to a globally-unique name before deploying.
 #
-# Required runtime secrets:
-#   fly secrets set REUSECODE_API_TOKEN="<caller-token>" SPRITE_TOKEN="<sprites-api-token>"
+# Required runtime secrets for the web coding agent:
+#   fly secrets set GOOGLE_API_KEY="<gemini-api-key>" SPRITE_TOKEN="<sprites-api-token>"
+# Optional bearer token for external POST /api/run clients:
+#   fly secrets set REUSECODE_API_TOKEN="<caller-token>"
 #
 # Optional: REUSECODE_SPRITE_NAME (default: reusecode)
 
@@ -22,6 +24,7 @@ primary_region = "iad"
 [env]
   # Documented runtime workspace inside the machine.
   REUSECODE_ROOT = "/work"
+  REUSECODE_MODEL = "google:gemini-3.8-flash"
 
 [http_service]
   # The container binds 0.0.0.0:8080; Fly proxies public HTTPS to this port.

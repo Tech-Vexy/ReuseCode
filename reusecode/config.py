@@ -153,7 +153,7 @@ class Settings(BaseModel):
     clone_depth: int = Field(default_factory=lambda: _env_int("REUSECODE_CLONE_DEPTH", 1))
 
     # --- Model / agent -----------------------------------------------------
-    model_name: str = Field(default_factory=lambda: os.environ.get("REUSECODE_MODEL", "openai:gpt-4o-mini"))
+    model_name: str = Field(default_factory=lambda: os.environ.get("REUSECODE_MODEL", "google:gemini-3.8-flash"))
     # Model for the conversational Pydantic AI agent. Empty = ``model_name``.
     # Accepts any pydantic-ai model string.
     agent_model: str = Field(default_factory=lambda: os.environ.get("REUSECODE_AGENT_MODEL", "").strip())
