@@ -92,10 +92,15 @@ def format_report(report: RunReport) -> str:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    agent = ReuseCodeAgent()
-    status = asyncio.run(agent.verify_connector())
+    async def _verify():
+        agent = ReuseCodeAgent()
+        try:
+            return await agent.verify_connector()
+        finally:
+            await agent.aclose()
+
+    status = asyncio.run(_verify())
     print(json.dumps(status.model_dump(), indent=2))
-    asyncio.run(agent.aclose())
     if not status.reachable:
         print(
             "\nGitHub is not reachable. Run inside a Sprite with the connector granted, "
@@ -107,13 +112,18 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    agent = ReuseCodeAgent()
-    report = asyncio.run(agent.run(args.idea, implement=not args.no_implement))
+    async def _run():
+        agent = ReuseCodeAgent()
+        try:
+            return await agent.run(args.idea, implement=not args.no_implement)
+        finally:
+            await agent.aclose()
+
+    report = asyncio.run(_run())
     if args.json:
         print(report.model_dump_json(indent=2))
     else:
         print(format_report(report))
-    asyncio.run(agent.aclose())
     return 0
 
 
