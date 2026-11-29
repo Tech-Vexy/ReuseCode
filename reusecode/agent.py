@@ -529,15 +529,26 @@ class ReuseCodeAgent:
             key=lambda e: e.score,
             reverse=True,
         )
-        if best.full_name not in {c.full_name for c in candidates}:
-            candidates.insert(0, best)
+        # The report's recommendation is the chosen foundation. Always try it
+        # first; a higher score under a different heuristic must not silently
+        # replace that decision at execution time.
+        candidates = [best, *(c for c in candidates if c.full_name != best.full_name)]
 
         last: ImplementationResult | None = None
+        attempts: list[str] = []
         for candidate in candidates:
             result = self._try_implement(spec, candidate)
             if result.working_result:
+                result.notes = [*attempts, *result.notes]
                 return result
+            summary = next(
+                (note for note in result.notes if "Baseline verification failed" in note or "Clone failed:" in note),
+                "candidate did not produce a verified working result",
+            )
+            attempts.append(f"Attempted {candidate.full_name}: {summary}")
             last = result
+        if last is not None:
+            last.notes = [*attempts, *last.notes]
         return last or ImplementationResult(repository=best.full_name, notes=["No candidate could be forked."])
 
     def _try_implement(self, spec: IdeaSpec, evaluation: RepoEvaluation) -> ImplementationResult:
@@ -565,6 +576,9 @@ class ReuseCodeAgent:
                 f"Baseline verification failed in {evaluation.full_name} "
                 f"(exit={baseline.returncode}); trying the next candidate."
             )
+            output = (baseline.stderr or baseline.stdout).strip()
+            if output:
+                result.notes.append(f"Baseline command output (last 1200 characters): {output[-1200:]}")
             return result
 
         edits, written = self.implement_gap(evaluation, spec, root)
