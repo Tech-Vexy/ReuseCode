@@ -72,8 +72,8 @@ export VIRTUAL_ENV
 PATH="$VENV_DIR/bin:$PATH"
 export PATH
 
-log "installing reusecode[agent] (editable)"
-uv pip install -e ".[agent]"
+log "installing reusecode[agent,dev] (editable; includes test tooling for verification)"
+uv pip install -e ".[agent,dev]"
 
 # --- 4. Verify the GitHub connector -----------------------------------------
 # The GitHub connector is discovered from the Sprite identity; no gateway URL

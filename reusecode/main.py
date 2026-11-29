@@ -167,7 +167,7 @@ async def _run_sprite_pipeline(idea: str, *, implement: bool) -> RunReport:
             "pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
             'export PATH="$HOME/.local/bin:$PATH" && '
             "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
-            "uv pip install --python .venv/bin/python -q -e . && "
+            "uv pip install --python .venv/bin/python -q -e '.[agent,dev]' && "
             '.venv/bin/reusecode run "$REUSECODE_IDEA" --json'
         )
         argv = ["bash", "-c", install_and_run]
@@ -465,7 +465,7 @@ def _cmd_sprite_run(args: argparse.Namespace) -> int:
                 "if ! command -v uv >/dev/null 2>&1; then pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
                 'export PATH="$HOME/.local/bin:$PATH" && '
                 "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
-                "uv pip install --python .venv/bin/python -q -e '.[agent]' && "
+                "uv pip install --python .venv/bin/python -q -e '.[agent,dev]' && "
                 '.venv/bin/reusecode run "$REUSECODE_IDEA"'
             )
             print("[sprite] bootstrapping and running the pipeline (this can take a few minutes)...")
