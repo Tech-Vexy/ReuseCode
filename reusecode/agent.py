@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .config import Settings, WorkspacePaths
@@ -26,10 +27,11 @@ from .discovery.search import decompose_idea, discover
 from .evaluation.scoring import choose_recommendation, evaluate_repository
 from .execution.adaptation import FileEdit, apply_patch, count_lines, generate_patch, select_gap
 from .execution.cloning import CloneResult, clone_repository, materialize_fixture, reset_dir
-from .execution.runner import CommandPolicy, CommandResult, run_command, scan_for_dangers
+from .execution.runner import CommandPolicy, CommandResult, detect_test_command, run_command, scan_for_dangers
 from .instrumentation import Stopwatch, UsageTracker
 from .memory.store import MemoryStore
 from .reporting.report import write_plan
+from .vectors import VectorError, build_vector_backend, cosine_similarity
 from .schemas import (
     BaselineComparison,
     DiscoveryResult,
@@ -43,7 +45,10 @@ from .schemas import (
     RunReport,
 )
 
-__all__ = ["ReuseCodeAgent", "build_agent", "AGENT_INSTRUCTIONS", "parse_pytest_counts"]
+__all__ = ["ReuseCodeAgent", "build_agent", "AGENT_INSTRUCTIONS", "parse_pytest_counts", "ProgressFn"]
+
+#: Callback receiving ``(stage, message)`` progress events during a run.
+ProgressFn = Callable[[str, str], None]
 
 AGENT_INSTRUCTIONS = """You are ReuseCode, a reuse-first software engineering agent.
 
@@ -115,6 +120,12 @@ class ReuseCodeAgent:
         self._inspections: dict[str, InspectionResult] = {}
         self._evaluations: dict[str, RepoEvaluation] = {}
         self._connector_status: ConnectorStatus | None = None
+        # Optional semantic memory; resolves lazily and degrades silently
+        # when the connector is unavailable.
+        self._vectors = None
+        self._vectors_resolved = False
+        self._vector_dead = False
+        self._idea_vector: list[float] | None = None
 
     # ------------------------------------------------------------------
     # Tools (see plan section 8). Each tool has exactly one responsibility.
@@ -124,10 +135,12 @@ class ReuseCodeAgent:
         self._connector_status = await self.connector.verify()
         return self._connector_status
 
-    async def search_repos(self, idea: str) -> tuple[IdeaSpec, DiscoveryResult]:
+    async def search_repos(
+        self, idea: str, *, status: ConnectorStatus | None = None
+    ) -> tuple[IdeaSpec, DiscoveryResult]:
         """Decompose an idea into requirements and discover candidate repositories."""
         spec = decompose_idea(idea)
-        discovery = await discover(self.connector, spec, self.settings)
+        discovery = await discover(self.connector, spec, self.settings, status=status)
         self.store.save_requirements(spec)
         self.store.save_idea(spec)
         self.store.save_discovery(discovery)
@@ -145,10 +158,23 @@ class ReuseCodeAgent:
         return fetched[full_name]
 
     async def inspect_repo(self, full_name: str, *, deep: bool = False, spec: IdeaSpec | None = None) -> InspectionResult:
-        """Inspect a repository: shallow by default, targeted source reading when deep."""
+        """Inspect a repository: shallow by default, targeted source reading when deep.
+
+        Results are cached by ``(full_name, commit_sha)``; a cached inspection is
+        reused when it already covers the requested depth, which keeps repeat
+        runs cheap.
+        """
         metadata = await self.repo_info(full_name)
-        inspection = await shallow_inspect(self.connector, full_name, metadata, self.settings)
-        if deep and spec is not None:
+        inspection: InspectionResult | None = None
+        cached = self.store.load_repository_snapshot(full_name, metadata.commit_sha)
+        if cached and cached.get("inspection"):
+            try:
+                inspection = InspectionResult(**cached["inspection"])
+            except Exception:
+                inspection = None
+        if inspection is None:
+            inspection = await shallow_inspect(self.connector, full_name, metadata, self.settings)
+        if deep and spec is not None and not inspection.source_snippets:
             inspection = await targeted_inspect(self.connector, inspection, spec, self.settings)
         self._inspections[full_name] = inspection
         self.store.save_repository_snapshot(metadata, inspection)
@@ -209,26 +235,67 @@ class ReuseCodeAgent:
     # ------------------------------------------------------------------
     # Full pipeline
     # ------------------------------------------------------------------
-    async def run(self, idea: str, *, implement: bool = True) -> RunReport:
-        """Run the full discover -> evaluate -> plan -> (fork & adapt) pipeline."""
+    async def run(
+        self,
+        idea: str,
+        *,
+        implement: bool = True,
+        progress: ProgressFn | None = None,
+    ) -> RunReport:
+        """Run the full discover -> evaluate -> plan -> (fork & adapt) pipeline.
+
+        ``progress`` is an optional synchronous callback invoked with
+        ``(stage, message)`` pairs so callers (e.g. the web UI) can stream
+        live status while the pipeline runs.
+        """
+        emit = progress or (lambda stage, message: None)
         with Stopwatch() as watch:
             status = await self.verify_connector()
-            spec, discovery = await self.search_repos(idea)
+            emit("connector", f"{status.backend}: reachable={status.reachable}")
+            spec, discovery = await self.search_repos(idea, status=status)
+            emit(
+                "discovery",
+                f"{discovery.deduplicated} unique candidates from {len(discovery.queries)} queries",
+            )
 
             evaluations: list[RepoEvaluation] = []
             if discovery.candidates:
                 shortlist = discovery.shortlist or [c.full_name for c in discovery.candidates][: self.settings.shortlist_size]
-                await fetch_many(self.connector, shortlist)
+                # Fetch metadata once for the whole shortlist; candidates whose
+                # metadata cannot be retrieved are skipped instead of aborting
+                # the run (repo_info would raise on them).
+                fetched = await fetch_many(self.connector, shortlist)
                 for name in shortlist:
-                    await self.repo_info(name)
-                for name in shortlist:
+                    meta = fetched.get(name)
+                    if meta is None:
+                        emit("metadata", f"skipping {name}: metadata unavailable")
+                        continue
+                    self._metadata[name] = meta
+                    self.store.save_repository_snapshot(meta)
+                inspectable = [n for n in shortlist if n in self._metadata]
+                recalled = await self._vector_recall(spec, set(inspectable))
+                if recalled:
+                    extra = await fetch_many(self.connector, recalled)
+                    for name, meta in extra.items():
+                        self._metadata[name] = meta
+                        self.store.save_repository_snapshot(meta)
+                    added = [n for n in recalled if n in self._metadata and n not in inspectable]
+                    if added:
+                        inspectable += added
+                        emit("vectors", f"semantic recall added {len(added)} prior-indexed candidate(s)")
+                for name in inspectable:
                     deep = name in discovery.deep_inspection
                     await self.inspect_repo(name, deep=deep, spec=spec)
-                for name in shortlist:
-                    evaluations.append(await self.score_repo(name, spec))
+                    emit("inspect", f"inspected {name}{' (targeted)' if deep else ''}")
+                for name in inspectable:
+                    evaluation = await self.score_repo(name, spec)
+                    evaluations.append(evaluation)
+                    emit("evaluate", f"{name}: {evaluation.verdict} (score {evaluation.score})")
                 # Cached repo metadata/inspection are persisted per commit SHA.
-                for name in shortlist:
+                for name in inspectable:
                     self.store.save_repository_snapshot(self._metadata[name], self._inspections.get(name))
+
+            await self._vector_rerank_and_record(spec, evaluations)
 
             adequate = status.reachable
             if not evaluations:
@@ -245,10 +312,18 @@ class ReuseCodeAgent:
 
             plan = self._build_plan(spec, evaluations, best, verdict, rationale)
             plan_path = self.generate_report(plan)
+            emit("verdict", f"{verdict}: {rationale[:160]}")
 
             implementation: ImplementationResult | None = None
             if implement and best is not None and verdict in {"Use", "Fork"}:
+                emit("implement", f"forking and adapting {best.full_name}")
                 implementation = await self._implement_best(spec, best, evaluations)
+                if implementation is not None:
+                    emit(
+                        "implement",
+                        f"{implementation.repository}: working_result={implementation.working_result} "
+                        f"tests {implementation.tests_passed}p/{implementation.tests_failed}f",
+                    )
                 # If the top-scoring candidate could not be verified but a lower
                 # ranked one was, the plan must reflect what was actually done.
                 if (
@@ -297,6 +372,110 @@ class ReuseCodeAgent:
     # ------------------------------------------------------------------
     # internals
     # ------------------------------------------------------------------
+    # -- optional backends (lazy; every failure degrades to a no-op) --------
+    async def _ensure_vectors(self):
+        if self._vectors is not None:
+            return self._vectors
+        if self._vectors_resolved:
+            return None
+        self._vectors_resolved = True
+        self._vectors = await build_vector_backend(self.settings)
+        return self._vectors
+
+    async def _embed(self, texts: list[str], *, input_type: str = "passage") -> list[list[float]] | None:
+        backend = await self._ensure_vectors()
+        if backend is None or self._vector_dead or not texts:
+            return None
+        try:
+            return await backend.embed(texts, input_type=input_type)
+        except VectorError:
+            self._vector_dead = True
+            return None
+
+    @staticmethod
+    def _idea_query_text(spec: IdeaSpec) -> str:
+        feats = "; ".join(f"{f.name}: {f.description}" for f in spec.features)
+        return f"{spec.title}. {spec.raw_idea} Required features: {feats}"[:2000]
+
+    def _evidence_text(self, evaluation: RepoEvaluation) -> str:
+        meta = self._metadata.get(evaluation.full_name)
+        inspection = self._inspections.get(evaluation.full_name)
+        parts = [evaluation.full_name]
+        if meta is not None:
+            parts += [meta.description or "", ", ".join(meta.topics), meta.primary_language or ""]
+        parts += [f"{f.feature_name}: {f.status}" for f in evaluation.feature_breakdown]
+        if inspection is not None:
+            parts.append(inspection.readme_excerpt[:800])
+            for snippet in list(inspection.source_snippets.values())[:4]:
+                parts.append(snippet[:400])
+        return " ".join(p for p in parts if p)[:4000]
+
+    async def _vector_recall(self, spec: IdeaSpec, exclude: set[str]) -> list[str]:
+        """Repositories previously indexed that are semantically similar to the idea."""
+        backend = await self._ensure_vectors()
+        if backend is None or self._vector_dead:
+            return []
+        vecs = await self._embed([self._idea_query_text(spec)], input_type="query")
+        if not vecs:
+            return []
+        self._idea_vector = vecs[0]
+        try:
+            hits = await backend.query(vecs[0], top_k=max(4, self.settings.vector_recall_size * 4))
+        except VectorError:
+            self._vector_dead = True
+            return []
+        recalled: list[str] = []
+        for hit in hits:
+            repo = hit.metadata.get("repo")
+            if isinstance(repo, str) and repo and repo not in exclude and repo not in recalled:
+                recalled.append(repo)
+            if len(recalled) >= self.settings.vector_recall_size:
+                break
+        return recalled
+
+    async def _vector_rerank_and_record(self, spec: IdeaSpec, evaluations: list[RepoEvaluation]) -> None:
+        """Score candidates by semantic similarity and persist evidence vectors."""
+        backend = await self._ensure_vectors()
+        if backend is None or self._vector_dead or not evaluations:
+            return
+        if self._idea_vector is None:
+            vecs = await self._embed([self._idea_query_text(spec)], input_type="query")
+            if not vecs:
+                return
+            self._idea_vector = vecs[0]
+        texts = [self._evidence_text(e) for e in evaluations]
+        vecs = await self._embed(texts)
+        if not vecs:
+            return
+        records: list[dict] = []
+        for evaluation, vec, text in zip(evaluations, vecs, texts):
+            sim = cosine_similarity(self._idea_vector, vec)
+            sim01 = max(0.0, min(1.0, (sim + 1.0) / 2.0))
+            bonus = round(5.0 * sim01, 2)
+            if bonus > 0:
+                evaluation.score = round(min(100.0, evaluation.score + bonus), 2)
+                evaluation.score_breakdown["semantic_fit"] = bonus
+                evaluation.verdict_rationale += (
+                    f" Semantic similarity to indexed code: {sim01:.2f} (+{bonus} score)."
+                )
+            records.append(
+                {
+                    "id": f"{evaluation.full_name}@{(evaluation.commit_sha or 'unknown')[:12]}",
+                    "values": vec,
+                    "metadata": {
+                        "repo": evaluation.full_name,
+                        "commit_sha": evaluation.commit_sha,
+                        "verdict": evaluation.verdict,
+                        "score": evaluation.score,
+                        "text": text[:500],
+                    },
+                }
+            )
+        try:
+            await backend.upsert(records)
+        except VectorError:
+            self._vector_dead = True
+
     def _build_plan(
         self,
         spec: IdeaSpec,
@@ -374,7 +553,9 @@ class ReuseCodeAgent:
         root = Path(clone.dest)
         result.notes.extend(self._scan_scripts(root))
 
-        baseline = self.run_project([sys.executable, "-m", "pytest", "-q"], root)
+        test_command = detect_test_command(root)
+        result.notes.append(f"Test command: {' '.join(test_command)}")
+        baseline = self.run_project(test_command, root)
         passed, failed = parse_pytest_counts(baseline.stdout + baseline.stderr)
         result.baseline_tests_passed = passed
         result.baseline_tests_failed = failed
@@ -398,7 +579,7 @@ class ReuseCodeAgent:
         result.files_changed = written
         result.lines_added = count_lines(edits)
 
-        after = self.run_project([sys.executable, "-m", "pytest", "-q"], root)
+        after = self.run_project(test_command, root)
         passed, failed = parse_pytest_counts(after.stdout + after.stderr)
         result.tests_passed = passed
         result.tests_failed = failed
@@ -454,6 +635,13 @@ class ReuseCodeAgent:
         return comparison
 
     async def aclose(self) -> None:
+        for resource in (self._vectors,):
+            if resource is not None:
+                close = getattr(resource, "aclose", None)
+                if close is not None:
+                    result = close()
+                    if hasattr(result, "__await__"):
+                        await result
         closer = getattr(self.connector, "aclose", None)
         if closer is not None:
             result = closer()
@@ -473,6 +661,14 @@ def _count_repo_lines(root: str | Path) -> int:
         except OSError:
             continue
     return total
+
+
+def _default_agent_model(settings: Settings) -> object:
+    """Pick the agent's model: ``REUSECODE_AGENT_MODEL`` or ``REUSECODE_MODEL``.
+
+    ``REUSECODE_AGENT_MODEL`` accepts any pydantic-ai model string.
+    """
+    return (settings.agent_model or "").strip() or settings.model_name
 
 
 def build_agent(model: object | None = None) -> object:
@@ -498,7 +694,7 @@ def build_agent(model: object | None = None) -> object:
 
     settings = Settings.from_env()
     agent = Agent(
-        model or settings.model_name,
+        model if model is not None else _default_agent_model(settings),
         deps_type=ReuseCodeAgent,
         instructions=AGENT_INSTRUCTIONS,
     )

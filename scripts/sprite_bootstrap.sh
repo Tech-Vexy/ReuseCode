@@ -81,11 +81,19 @@ log "installing reusecode[agent] (editable)"
 uv pip install -e ".[agent]"
 
 # --- 4. Verify the GitHub connector -----------------------------------------
+# Inside a Sprite the connector gateway is auto-discovered via
+# /v1/gateway/list, so REUSECODE_GITHUB_GATEWAY_URL is optional. When it *is*
+# set (e.g. running outside a Sprite), reusecode verify probes that URL.
 if [ -z "${REUSECODE_GITHUB_GATEWAY_URL:-}" ]; then
-    die "REUSECODE_GITHUB_GATEWAY_URL is not set. Configure the Fly Sprites GitHub Connector first, then export its gateway URL (in a Fly Machine: fly secrets set REUSECODE_GITHUB_GATEWAY_URL=...) and re-run this script."
+    log "REUSECODE_GITHUB_GATEWAY_URL not set; will try gateway auto-discovery (works inside a Sprite)."
 fi
 
-log "probing the Sprites GitHub Connector at the configured gateway..."
-reusecode verify
+log "probing the GitHub connector..."
+if reusecode verify; then
+    log "connector probe passed."
+else
+    log "warning: connector probe did not pass - check that a GitHub connector is granted to this Sprite"
+    log "(Sprites dashboard -> Connectors -> access policy) and re-run 'reusecode verify'."
+fi
 
 log "done."

@@ -51,5 +51,5 @@ WORKDIR /work
 EXPOSE 8080
 
 ENTRYPOINT ["reusecode"]
-# Web chat by default; override with `verify` or `run "..."` as needed.
-CMD ["web", "--host", "0.0.0.0", "--port", "8080"]
+# Built-in web/API service by default; override with `verify` or `run "..."`.
+CMD ["web", "--engine", "builtin", "--host", "0.0.0.0", "--port", "8080"]

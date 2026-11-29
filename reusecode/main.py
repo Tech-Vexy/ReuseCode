@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -132,7 +134,7 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
 
 
 def _serve_deterministic(host: str, port: int) -> int:
-    """A dependency-free chat interface backed by the deterministic pipeline."""
+    """Serve the browser chat and authenticated JSON API over the pipeline."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     page = _CHAT_PAGE
@@ -148,27 +150,93 @@ def _serve_deterministic(host: str, port: int) -> int:
         def do_GET(self) -> None:  # noqa: N802
             if self.path in {"/", "/index.html"}:
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            elif self.path == "/healthz":
+                self._send(200, b'{"status":"ok"}', "application/json")
             else:
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path != "/api/chat":
+            if self.path not in {"/api/chat", "/api/run"}:
                 self._send(404, b"not found", "text/plain")
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length) or b"{}")
+
+            if self.path == "/api/run":
+                api_token = os.environ.get("REUSECODE_API_TOKEN", "")
+                if not api_token:
+                    self._send(503, b'{"error":"REUSECODE_API_TOKEN is not configured"}', "application/json")
+                    return
+                supplied = self.headers.get("Authorization", "")
+                if not supplied.startswith("Bearer ") or not hmac.compare_digest(
+                    supplied[7:], api_token
+                ):
+                    self._send(401, b'{"error":"valid bearer token required"}', "application/json")
+                    return
+
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send(400, b'{"error":"invalid Content-Length"}', "application/json")
+                return
+            if length < 1 or length > 1_000_000:
+                self._send(413 if length > 1_000_000 else 400, b'{"error":"request body must be 1-1000000 bytes"}', "application/json")
+                return
+            try:
+                payload = json.loads(self.rfile.read(length))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send(400, b'{"error":"request body must be valid JSON"}', "application/json")
+                return
+            if not isinstance(payload, dict):
+                self._send(400, b'{"error":"request body must be a JSON object"}', "application/json")
+                return
             idea = str(payload.get("idea", "")).strip()
             if not idea:
                 self._send(400, b'{"error":"idea is required"}', "application/json")
                 return
+
+            if self.path == "/api/run":
+                implement = payload.get("implement", False)
+                if not isinstance(implement, bool):
+                    self._send(400, b'{"error":"implement must be a boolean"}', "application/json")
+                    return
+                agent = ReuseCodeAgent()
+                try:
+                    report = asyncio.run(agent.run(idea, implement=implement))
+                    body = report.model_dump_json().encode("utf-8")
+                    self._send(200, body, "application/json; charset=utf-8")
+                except Exception as exc:
+                    body = json.dumps({"error": str(exc)}).encode("utf-8")
+                    self._send(500, body, "application/json; charset=utf-8")
+                finally:
+                    asyncio.run(agent.aclose())
+                return
+
+            # Stream Server-Sent Events so the UI shows each pipeline stage
+            # (connector -> discovery -> inspect -> evaluate -> verdict ->
+            # implement) live instead of a single blocking request.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def _sse(payload: dict) -> None:
+                try:
+                    self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def emit(stage: str, message: str) -> None:
+                _sse({"stage": stage, "message": message})
+
             agent = ReuseCodeAgent()
             try:
-                report = asyncio.run(agent.run(idea, implement=bool(payload.get("implement", True))))
-                body = json.dumps(
-                    {"summary": format_report(report), "plan_path": report.plan_path},
-                    default=str,
-                ).encode("utf-8")
-                self._send(200, body, "application/json")
+                report = asyncio.run(
+                    agent.run(idea, implement=bool(payload.get("implement", True)), progress=emit)
+                )
+                _sse({"stage": "done", "summary": format_report(report), "plan_path": report.plan_path})
+            except Exception as exc:  # surface pipeline failures to the UI
+                _sse({"stage": "error", "message": str(exc)})
             finally:
                 asyncio.run(agent.aclose())
 
@@ -176,7 +244,7 @@ def _serve_deterministic(host: str, port: int) -> int:
             return
 
     server = ThreadingHTTPServer((host, port), Handler)
-    print(f"ReuseCode chat running at http://{host}:{port} (Ctrl+C to stop)")
+    print(f"ReuseCode web service running at http://{host}:{port} (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -210,6 +278,167 @@ def _cmd_web(args: argparse.Namespace) -> int:
     return _serve_deterministic(args.host, args.port)
 
 
+# ---------------------------------------------------------------------------
+# Fly.io Sprites control-plane commands
+# ---------------------------------------------------------------------------
+def _sprites_client():
+    from .sprites import SpritesError, build_sprites_client
+
+    client = build_sprites_client()
+    if not client._token:
+        raise SpritesError(
+            "No Sprites token configured. Set SPRITE_TOKEN (or SPRITES_TOKEN / "
+            "SPRITES_API_TOKEN / SPRITE_API_TOKEN) - create one at https://sprites.dev/account."
+        )
+    return client
+
+
+def _project_root() -> Path:
+    """The ReuseCode source tree (parent of the installed package dir)."""
+    return Path(__file__).resolve().parent.parent
+
+
+def _cmd_sprite_ensure(args: argparse.Namespace) -> int:
+    client = _sprites_client()
+
+    async def _ensure():
+        try:
+            return await client.ensure_sprite(args.name or _settings().sprite_name, public_url=args.public)
+        finally:
+            await client.aclose()
+
+    info = asyncio.run(_ensure())
+    print(json.dumps(info.model_dump(), indent=2))
+    return 0
+
+
+def _cmd_sprite_push(args: argparse.Namespace) -> int:
+    client = _sprites_client()
+    settings = _settings()
+    name = args.name or settings.sprite_name
+    local = Path(args.path) if args.path else _project_root()
+    remote = args.remote or settings.sprite_remote_dir
+
+    async def _push():
+        try:
+            return await client.push_directory(name, local, remote)
+        finally:
+            await client.aclose()
+
+    result = asyncio.run(_push())
+    print(result.stdout or result.raw or "(no output)")
+    if not result.ok:
+        print(f"push failed: {result.stderr or result.raw[:400]}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_sprite_exec(args: argparse.Namespace) -> int:
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        print("usage: reusecode sprite exec -- <command> [args...]", file=sys.stderr)
+        return 2
+    client = _sprites_client()
+    settings = _settings()
+    name = args.name or settings.sprite_name
+
+    async def _exec():
+        try:
+            return await client.exec(
+                name, command, cwd=args.cwd, env=_parse_env(args.env), timeout=args.timeout
+            )
+        finally:
+            await client.aclose()
+
+    result = asyncio.run(_exec())
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    if result.timed_out:
+        print(f"\n[exec] timed out after {result.duration_seconds}s", file=sys.stderr)
+    return 0 if result.ok else (result.returncode or 1)
+
+
+def _cmd_sprite_gateway(args: argparse.Namespace) -> int:
+    """List the connectors configured for the organization (controller side)."""
+    import httpx
+
+    from .sprites import CONNECTOR_LIST_URL, resolve_sprite_token
+
+    token = resolve_sprite_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    with httpx.Client(timeout=20.0, headers=headers) as http:
+        resp = http.get(CONNECTOR_LIST_URL)
+    print(resp.text[:8000])
+    return 0 if resp.status_code == 200 else 1
+
+
+def _cmd_sprite_run(args: argparse.Namespace) -> int:
+    """Deploy ReuseCode into the Sprite and run the pipeline there.
+
+    This is the hackathon path: the agent executes *inside* the Sprite, so the
+    GitHub connector gateway authenticates it and all workspace state persists.
+    """
+    from .sprites import SpritesError
+
+    settings = _settings()
+    client = _sprites_client()
+    name = args.name or settings.sprite_name
+    remote = args.remote or settings.sprite_remote_dir
+
+    async def _run() -> int:
+        try:
+            info = await client.ensure_sprite(name, public_url=args.public)
+            print(f"[sprite] {info.name} status={info.status} url={info.url or '-'}")
+
+            local = Path(args.path) if args.path else _project_root()
+            print(f"[sprite] pushing {local} -> {name}:{remote}")
+            push = await client.push_directory(name, local, remote)
+            if not push.ok:
+                print(f"[sprite] push failed: {push.stderr or push.raw[:400]}", file=sys.stderr)
+                return 1
+
+            idea_env = {"REUSECODE_IDEA": args.idea, "REUSECODE_ROOT": "/work"}
+            script = (
+                f"cd -- {shlex.quote(remote)} && "
+                "if ! command -v uv >/dev/null 2>&1; then pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
+                'export PATH="$HOME/.local/bin:$PATH" && '
+                "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
+                "uv pip install --python .venv/bin/python -q -e '.[agent]' && "
+                '.venv/bin/reusecode run "$REUSECODE_IDEA"'
+            )
+            print("[sprite] bootstrapping and running the pipeline (this can take a few minutes)...")
+            result = await client.exec(name, ["bash", "-c", script], env=idea_env, timeout=args.timeout)
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            if result.timed_out:
+                print(f"\n[sprite] run timed out after {result.duration_seconds}s", file=sys.stderr)
+            return 0 if result.ok else (result.returncode or 1)
+        except SpritesError as exc:
+            print(f"[sprite] error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            await client.aclose()
+
+    return asyncio.run(_run())
+
+
+def _settings():
+    from .config import Settings
+
+    return Settings.from_env()
+
+
+def _parse_env(pairs: list[str] | None) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for pair in pairs or []:
+        if "=" in pair:
+            key, value = pair.split("=", 1)
+            env[key] = value
+    return env
+
+
 _CHAT_PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -221,7 +450,7 @@ _CHAT_PAGE = """<!doctype html>
   h1 { font-size: 1.4rem; }
   textarea { width: 100%; min-height: 4.5rem; padding: .6rem; font: inherit; }
   button { margin-top: .6rem; padding: .5rem 1rem; font: inherit; cursor: pointer; }
-  pre { white-space: pre-wrap; background: rgba(127,127,127,.12); padding: 1rem; border-radius: .5rem; }
+  pre { white-space: pre-wrap; background: rgba(127,127,127,.12); padding: 1rem; border-radius: .5rem; max-height: 70vh; overflow: auto; }
   .muted { opacity: .7; font-size: .9rem; }
 </style>
 </head>
@@ -234,18 +463,45 @@ _CHAT_PAGE = """<!doctype html>
   <pre id="out">Ready.</pre>
 <script>
   const out = document.getElementById('out');
-  document.getElementById('go').onclick = async () => {
-    out.textContent = 'Running discovery, inspection and evaluation...';
+  const btn = document.getElementById('go');
+  btn.onclick = async () => {
+    btn.disabled = true;
+    out.textContent = '';
+    const log = (line) => { out.textContent += line + '\n'; out.scrollTop = out.scrollHeight; };
+    log('Running discovery, inspection and evaluation...');
     try {
       const resp = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idea: document.getElementById('idea').value, implement: true }),
       });
-      const data = await resp.json();
-      out.textContent = data.summary || data.error || JSON.stringify(data, null, 2);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            const ev = JSON.parse(line.slice(6));
+            if (ev.stage === 'done') {
+              log('\n' + (ev.summary || JSON.stringify(ev)));
+            } else if (ev.stage === 'error') {
+              log('\nError: ' + ev.message);
+            } else {
+              log(`[${ev.stage}] ${ev.message}`);
+            }
+          }
+        }
+      }
     } catch (err) {
-      out.textContent = 'Error: ' + err;
+      log('Error: ' + err);
+    } finally {
+      btn.disabled = false;
     }
   };
 </script>
@@ -282,6 +538,40 @@ def build_parser() -> argparse.ArgumentParser:
     web.add_argument("--engine", choices=["auto", "pydantic-ai", "builtin"], default="auto")
     web.add_argument("--offline", action="store_true")
     web.set_defaults(func=_cmd_web)
+
+    sprite = sub.add_parser("sprite", help="manage the Fly.io Sprite ReuseCode runs in")
+    sprite_sub = sprite.add_subparsers(dest="sprite_command", required=True)
+
+    ensure = sprite_sub.add_parser("ensure", help="create the Sprite if needed and print its info")
+    ensure.add_argument("--name", default=None, help="sprite name (default: REUSECODE_SPRITE_NAME or 'reusecode')")
+    ensure.add_argument("--public", action="store_true", help="make the sprite URL publicly accessible")
+    ensure.set_defaults(func=_cmd_sprite_ensure)
+
+    push = sprite_sub.add_parser("push", help="push the local source tree into the Sprite")
+    push.add_argument("--name", default=None)
+    push.add_argument("--path", default=None, help="local directory to push (default: repo root)")
+    push.add_argument("--remote", default=None, help="remote dir (default: /work/reusecode)")
+    push.set_defaults(func=_cmd_sprite_push)
+
+    execp = sprite_sub.add_parser("exec", help="run a command inside the Sprite")
+    execp.add_argument("command", nargs=argparse.REMAINDER, help="command and args, e.g. -- ls -la /work")
+    execp.add_argument("--name", default=None)
+    execp.add_argument("--cwd", default=None)
+    execp.add_argument("--env", action="append", default=[], help="KEY=VALUE, repeatable")
+    execp.add_argument("--timeout", type=float, default=300.0)
+    execp.set_defaults(func=_cmd_sprite_exec)
+
+    gateway = sprite_sub.add_parser("gateway", help="list connectors granted to Sprites")
+    gateway.set_defaults(func=_cmd_sprite_gateway)
+
+    srun = sprite_sub.add_parser("run", help="deploy ReuseCode into the Sprite and run an idea there")
+    srun.add_argument("idea", help="natural-language description of the software idea")
+    srun.add_argument("--name", default=None)
+    srun.add_argument("--path", default=None, help="local source dir to push (default: repo root)")
+    srun.add_argument("--remote", default=None, help="remote dir (default: /work/reusecode)")
+    srun.add_argument("--public", action="store_true", help="make the sprite URL publicly accessible")
+    srun.add_argument("--timeout", type=float, default=1800.0, help="max seconds for the remote run")
+    srun.set_defaults(func=_cmd_sprite_run)
     return parser
 
 
@@ -289,7 +579,17 @@ def cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _configure_env(args)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        # Surface Sprites/connector failures cleanly instead of a traceback.
+        from .sprites import SpritesError
+        from .connectors.github import ConnectorError
+
+        if isinstance(exc, (SpritesError, ConnectorError)):
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        raise
 
 
 def main() -> int:  # pragma: no cover - thin wrapper

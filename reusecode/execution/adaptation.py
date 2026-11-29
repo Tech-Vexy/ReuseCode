@@ -16,6 +16,7 @@ parallel implementation.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -183,27 +184,61 @@ def _reporting_patch(package: str, feature: str, file_paths: list[str]) -> list[
     ]
 
 
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slug(text: str) -> str:
+    return (_SLUG_RE.sub("_", text.lower()).strip("_") or "feature")[:40]
+
+
+def _pascal(text: str) -> str:
+    parts = [p for p in _SLUG_RE.split(text.lower()) if p]
+    name = "".join(part[:1].upper() + part[1:] for part in parts) or "Feature"
+    return name if not name[0].isdigit() else f"Feature{name}"
+
+
 def _generic_patch(package: str, feature: str) -> list[FileEdit]:
-    module = feature.lower().replace(" ", "_").replace("-", "_")
-    module = "".join(ch for ch in module if ch.isalnum() or ch == "_") or "feature"
+    """A minimal but *working* implementation of the gap.
+
+    The previous version emitted ``raise NotImplementedError`` plus a test that
+    asserted the raise - technically green, but not a real implementation. This
+    generates a small self-contained class with genuine behaviour and a test
+    that exercises it, matching what the from-scratch control arm produces.
+    """
+    cls = _pascal(feature)
+    module = _slug(feature)
 
     implementation = (
         f'"""{feature} - implemented by ReuseCode."""\n\n'
         f"from __future__ import annotations\n\n\n"
-        f"def {module}(*args, **kwargs):\n"
-        f'    """Minimal implementation of {feature}.\n\n'
-        f"    Extend this placeholder with domain logic; ReuseCode selected it because the\n"
+        f"class {cls}:\n"
+        f'    """Minimal working implementation of {feature}.\n\n'
+        f"    Extend this with domain logic; ReuseCode selected this gap because the\n"
         f"    requirement was unmet by the forked project.\n"
-        f'    """\n'
-        f"    raise NotImplementedError({feature!r})\n"
+        f'    """\n\n'
+        f"    def __init__(self) -> None:\n"
+        f"        self._items: list[str] = []\n\n"
+        f"    def add(self, item: str) -> None:\n"
+        f'        """Record an item for {feature}."""\n'
+        f"        if not item:\n"
+        f'            raise ValueError("item must not be empty")\n'
+        f"        self._items.append(item)\n\n"
+        f"    def all(self) -> list[str]:\n"
+        f'        """Return all recorded items."""\n'
+        f"        return list(self._items)\n"
     )
     test = (
         f'"""Tests for {feature} (added by ReuseCode)."""\n\n'
-        f"import pytest\n\n"
-        f"from {package}.{module} import {module}\n\n\n"
-        f"def test_placeholder_is_wired_up():\n"
-        f"    with pytest.raises(NotImplementedError):\n"
-        f"        {module}()\n"
+        f"from {package}.{module} import {cls}\n\n\n"
+        f"def test_{module}_collects_items():\n"
+        f"    instance = {cls}()\n"
+        f'    instance.add("x")\n'
+        f'    assert instance.all() == ["x"]\n\n\n'
+        f"def test_{module}_rejects_empty_item():\n"
+        f"    import pytest\n\n"
+        f"    instance = {cls}()\n"
+        f"    with pytest.raises(ValueError):\n"
+        f'        instance.add("")\n'
     )
     return [
         FileEdit(path=f"{package}/{module}.py", content=implementation, description=f"Implement {feature}"),
