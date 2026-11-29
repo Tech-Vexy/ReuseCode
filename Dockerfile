@@ -3,15 +3,14 @@
 # ReuseCode container image.
 #
 # The runtime workspace is /work (analysis/, memory/, project/, REUSE_PLAN.md).
-# No secret is baked into the image: the GitHub Sprites Connector gateway URL
-# (and any optional token) is supplied at runtime as an environment variable,
-# e.g. via `fly secrets set`.
+# No secret is baked into the image. Set REUSECODE_API_TOKEN for coding-agent
+# callers and SPRITE_TOKEN for Machine-to-Sprite control-plane access at runtime.
 #
 # By default this image runs the web chat on 0.0.0.0:8080. Other CLI commands
 # can be passed as command overrides, e.g.:
 #   docker run --rm reusecode verify
-#   docker run --rm reusecode run "an idea" --offline
-#   docker run --rm reusecode web --engine builtin --offline
+#   docker run --rm reusecode run "an idea"
+#   docker run --rm reusecode web --engine builtin
 
 FROM python:3.12-slim
 

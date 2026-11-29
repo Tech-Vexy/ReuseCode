@@ -323,7 +323,24 @@ def _quote(value: str) -> str:
     return quote(value, safe="")
 
 
-_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "work", ".mypy_cache"}
+_SKIP_DIRS = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+    "work", ".mypy_cache", ".aws", ".ssh", ".devin",
+}
+
+
+def _is_sensitive_path(path: Path) -> bool:
+    for part in path.parts:
+        name = part.lower()
+        if (
+            name == ".sprite"
+            or name == ".env"
+            or name.startswith(".env.")
+            or "credential" in name
+            or "secret" in name
+        ):
+            return True
+    return False
 
 
 def _tar_gz(root: Path) -> bytes:
@@ -331,7 +348,11 @@ def _tar_gz(root: Path) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for path in sorted(root.rglob("*")):
-            if any(part in _SKIP_DIRS for part in path.parts) or path.suffix == ".pyc":
+            if (
+                any(part in _SKIP_DIRS for part in path.parts)
+                or _is_sensitive_path(path)
+                or path.suffix == ".pyc"
+            ):
                 continue
             if path.is_file():
                 tar.add(path, arcname=path.relative_to(root).as_posix())

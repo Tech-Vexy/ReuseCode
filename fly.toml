@@ -1,23 +1,16 @@
-# fly.toml — Fly.io Machines app for ReuseCode (FALLBACK deployment path).
+# fly.toml — ReuseCode web service on Fly Machines, controlling a Fly Sprite.
 #
-# The primary deployment for Hacksgiving is a Fly.io *Sprite*, driven by
-# `reusecode sprite run/ensure/push/exec` — see README "Deployment — Fly.io
-# Sprites". A Machines app does NOT satisfy the "agent runs on a Sprite"
-# requirement and cannot use the Sprites connector gateway (which
-# authenticates Sprites via Fly.io request signatures, not Machines).
+# The Machine hosts the authenticated coding-agent API. Each request is
+# dispatched to the named Sprite, where GitHub connector access is available.
 #
-# Deploy only if you need the web chat hosted without a Sprite:
-#   fly launch --no-deploy      # or set `app` below and run `fly deploy`
+# Deploy with:
+#   fly deploy
 # Change `app` to a globally-unique name before deploying.
 #
-# CREDENTIALS — never hardcode these:
-#   For the Machines path, provide the GitHub connector gateway URL (or a
-#   direct GitHub token for local-style access) as runtime secrets:
+# Required runtime secrets:
+#   fly secrets set REUSECODE_API_TOKEN="<caller-token>" SPRITE_TOKEN="<sprites-api-token>"
 #
-#       fly secrets set REUSECODE_GITHUB_GATEWAY_URL="https://api.sprites.dev/v1/gateway/github/<conn_id>"
-#       fly secrets set REUSECODE_GITHUB_TOKEN="ghp_..."   # optional, local-dev style
-#
-# The container's default command serves the web chat on 0.0.0.0:8080.
+# Optional: REUSECODE_SPRITE_NAME (default: reusecode)
 
 app = "reusecode"
 primary_region = "iad"
@@ -40,10 +33,10 @@ primary_region = "iad"
   min_machines_running = 0
   processes = ["app"]
 
-  # Health check on the web chat root.
+  # Health check for the web service.
   [[http_service.checks]]
     interval = "30s"
     timeout = "5s"
     grace_period = "10s"
     method = "GET"
-    path = "/"
+    path = "/healthz"

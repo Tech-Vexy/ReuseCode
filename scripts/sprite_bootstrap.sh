@@ -2,21 +2,16 @@
 #
 # sprite_bootstrap.sh — bootstrap ReuseCode inside a Fly Sprite.
 #
-# Usage:
-#   REUSECODE_GITHUB_GATEWAY_URL="https://<gateway-host>" \
-#       sh scripts/sprite_bootstrap.sh
-#
-#   # or copy it into the Sprite and run it directly:
-#   chmod +x scripts/sprite_bootstrap.sh && ./scripts/sprite_bootstrap.sh
+# Usage inside a Fly Sprite:
+#   sh scripts/sprite_bootstrap.sh
 #
 # What it does:
 #   1. Ensures a Python >= 3.12 interpreter is available.
 #   2. Ensures `uv` is installed (installs it with pip if missing).
 #   3. Creates (or reuses) a virtual environment and installs the package with
 #      the `agent` extra (editable).
-#   4. Runs `reusecode verify`, which probes the Sprites GitHub Connector
-#      gateway. If REUSECODE_GITHUB_GATEWAY_URL is unset it prints a clear
-#      message and exits non-zero.
+#   4. Runs `reusecode verify`, which checks the GitHub connector granted to
+#      the Sprite through its access policy.
 #
 # It is idempotent and fully non-interactive: re-running it is safe.
 #
@@ -81,13 +76,8 @@ log "installing reusecode[agent] (editable)"
 uv pip install -e ".[agent]"
 
 # --- 4. Verify the GitHub connector -----------------------------------------
-# Inside a Sprite the connector gateway is auto-discovered via
-# /v1/gateway/list, so REUSECODE_GITHUB_GATEWAY_URL is optional. When it *is*
-# set (e.g. running outside a Sprite), reusecode verify probes that URL.
-if [ -z "${REUSECODE_GITHUB_GATEWAY_URL:-}" ]; then
-    log "REUSECODE_GITHUB_GATEWAY_URL not set; will try gateway auto-discovery (works inside a Sprite)."
-fi
-
+# The GitHub connector is discovered from the Sprite identity; no gateway URL
+# or GitHub token is needed inside the Sprite.
 log "probing the GitHub connector..."
 if reusecode verify; then
     log "connector probe passed."

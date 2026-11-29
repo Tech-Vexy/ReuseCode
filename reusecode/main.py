@@ -97,7 +97,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     print(json.dumps(status.model_dump(), indent=2))
     asyncio.run(agent.aclose())
     if not status.reachable:
-        print("\nConnector is not reachable. Configure REUSECODE_GITHUB_GATEWAY_URL or run with --offline.", file=sys.stderr)
+        print(
+            "\nGitHub is not reachable. Run inside a Sprite with the connector granted, "
+            "or configure REUSECODE_GITHUB_TOKEN / REUSECODE_GITHUB_GATEWAY_URL.",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
@@ -133,6 +137,53 @@ def _cmd_experiment(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _run_sprite_pipeline(idea: str, *, implement: bool) -> RunReport:
+    """Sync this deployment to its Sprite and run research there."""
+    from .sprites import SpritesError
+
+    settings = Settings.from_env()
+    client = _sprites_client()
+    name = settings.sprite_name
+    remote = settings.sprite_remote_dir
+    try:
+        await client.ensure_sprite(name)
+        pushed = await client.push_directory(name, _project_root(), remote)
+        if not pushed.ok:
+            raise SpritesError(f"could not sync ReuseCode to Sprite {name}: {pushed.stderr or pushed.raw}")
+
+        install_and_run = (
+            f"cd -- {shlex.quote(remote)} && "
+            "if ! command -v uv >/dev/null 2>&1; then "
+            "pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
+            'export PATH="$HOME/.local/bin:$PATH" && '
+            "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
+            "uv pip install --python .venv/bin/python -q -e . && "
+            '.venv/bin/reusecode run "$REUSECODE_IDEA" --json'
+        )
+        argv = ["bash", "-c", install_and_run]
+        if not implement:
+            argv[-1] += " --no-implement"
+        result = await client.exec(
+            name,
+            argv,
+            env={
+                "REUSECODE_IDEA": idea,
+                "REUSECODE_ROOT": "/work",
+                "REUSECODE_OFFLINE": "0",
+            },
+            timeout=1800,
+        )
+        if not result.ok:
+            reason = "Sprite run timed out" if result.timed_out else (result.stderr or result.stdout)
+            raise SpritesError(f"ReuseCode failed inside Sprite {name}: {reason[-1200:]}")
+        try:
+            return RunReport.model_validate_json(result.stdout)
+        except Exception as exc:
+            raise SpritesError(f"Sprite {name} returned an invalid run report: {result.stdout[-1200:]}") from exc
+    finally:
+        await client.aclose()
+
+
 def _serve_deterministic(host: str, port: int) -> int:
     """Serve the browser chat and authenticated JSON API over the pipeline."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -160,17 +211,16 @@ def _serve_deterministic(host: str, port: int) -> int:
                 self._send(404, b"not found", "text/plain")
                 return
 
-            if self.path == "/api/run":
-                api_token = os.environ.get("REUSECODE_API_TOKEN", "")
-                if not api_token:
-                    self._send(503, b'{"error":"REUSECODE_API_TOKEN is not configured"}', "application/json")
-                    return
-                supplied = self.headers.get("Authorization", "")
-                if not supplied.startswith("Bearer ") or not hmac.compare_digest(
-                    supplied[7:], api_token
-                ):
-                    self._send(401, b'{"error":"valid bearer token required"}', "application/json")
-                    return
+            api_token = os.environ.get("REUSECODE_API_TOKEN", "")
+            if not api_token:
+                self._send(503, b'{"error":"REUSECODE_API_TOKEN is not configured"}', "application/json")
+                return
+            supplied = self.headers.get("Authorization", "")
+            if not supplied.startswith("Bearer ") or not hmac.compare_digest(
+                supplied[7:], api_token
+            ):
+                self._send(401, b'{"error":"valid bearer token required"}', "application/json")
+                return
 
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -198,16 +248,18 @@ def _serve_deterministic(host: str, port: int) -> int:
                 if not isinstance(implement, bool):
                     self._send(400, b'{"error":"implement must be a boolean"}', "application/json")
                     return
-                agent = ReuseCodeAgent()
                 try:
-                    report = asyncio.run(agent.run(idea, implement=implement))
-                    body = report.model_dump_json().encode("utf-8")
+                    report = asyncio.run(_run_sprite_pipeline(idea, implement=implement))
+                    body = json.dumps(
+                        {"report": report.model_dump(mode="json"), "execution": {"backend": "sprite"}}
+                    ).encode("utf-8")
                     self._send(200, body, "application/json; charset=utf-8")
                 except Exception as exc:
+                    from .sprites import SpritesError
+
+                    status = 502 if isinstance(exc, SpritesError) else 500
                     body = json.dumps({"error": str(exc)}).encode("utf-8")
-                    self._send(500, body, "application/json; charset=utf-8")
-                finally:
-                    asyncio.run(agent.aclose())
+                    self._send(status, body, "application/json; charset=utf-8")
                 return
 
             # Stream Server-Sent Events so the UI shows each pipeline stage
@@ -229,16 +281,14 @@ def _serve_deterministic(host: str, port: int) -> int:
             def emit(stage: str, message: str) -> None:
                 _sse({"stage": stage, "message": message})
 
-            agent = ReuseCodeAgent()
             try:
+                emit("sprite", "syncing ReuseCode to the Sprite and running research")
                 report = asyncio.run(
-                    agent.run(idea, implement=bool(payload.get("implement", True)), progress=emit)
+                    _run_sprite_pipeline(idea, implement=bool(payload.get("implement", True)))
                 )
                 _sse({"stage": "done", "summary": format_report(report), "plan_path": report.plan_path})
             except Exception as exc:  # surface pipeline failures to the UI
                 _sse({"stage": "error", "message": str(exc)})
-            finally:
-                asyncio.run(agent.aclose())
 
         def log_message(self, *args: object) -> None:  # keep the console quiet
             return
@@ -449,6 +499,7 @@ _CHAT_PAGE = """<!doctype html>
   body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; padding: 2rem; max-width: 60rem; margin-inline: auto; }
   h1 { font-size: 1.4rem; }
   textarea { width: 100%; min-height: 4.5rem; padding: .6rem; font: inherit; }
+  input { width: 100%; padding: .6rem; font: inherit; margin: .5rem 0; }
   button { margin-top: .6rem; padding: .5rem 1rem; font: inherit; cursor: pointer; }
   pre { white-space: pre-wrap; background: rgba(127,127,127,.12); padding: 1rem; border-radius: .5rem; max-height: 70vh; overflow: auto; }
   .muted { opacity: .7; font-size: .9rem; }
@@ -458,6 +509,7 @@ _CHAT_PAGE = """<!doctype html>
   <h1>ReuseCode</h1>
   <p class="muted">Discover before you generate. Describe a software idea and ReuseCode will search for existing
   implementations, evaluate them with evidence, and recommend USE / FORK / COMBINE / BUILD.</p>
+  <input id="token" type="password" autocomplete="off" placeholder="API bearer token" />
   <textarea id="idea" placeholder="Offline-first school management system for a single school, built with Python and SQLite. Needs student registration, role-based access control and academic reporting."></textarea>
   <button id="go">Find reusable software</button>
   <pre id="out">Ready.</pre>
@@ -472,9 +524,16 @@ _CHAT_PAGE = """<!doctype html>
     try {
       const resp = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + document.getElementById('token').value,
+        },
         body: JSON.stringify({ idea: document.getElementById('idea').value, implement: true }),
       });
+      if (!resp.ok) {
+        log('Request failed (' + resp.status + '): ' + await resp.text());
+        return;
+      }
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
