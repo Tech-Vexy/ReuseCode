@@ -3,8 +3,8 @@
 # ReuseCode container image.
 #
 # The runtime workspace is /work (analysis/, memory/, project/, REUSE_PLAN.md).
-# No secret is baked into the image. Set REUSECODE_API_TOKEN for coding-agent
-# callers and SPRITE_TOKEN for Machine-to-Sprite control-plane access at runtime.
+# No secret is baked into the image. Set SPRITE_TOKEN for Machine-to-Sprite
+# control-plane access at runtime.
 #
 # By default this image runs the web chat on 0.0.0.0:8080. Other CLI commands
 # can be passed as command overrides, e.g.:

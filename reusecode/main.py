@@ -314,13 +314,6 @@ def _serve_deterministic(host: str, port: int) -> int:
                 self._send(404, b"not found", "text/plain")
                 return
 
-            supplied = self.headers.get("Authorization", "")
-            api_token = os.environ.get("REUSECODE_API_TOKEN", "")
-            bearer_ok = bool(
-                api_token
-                and supplied.startswith("Bearer ")
-                and hmac.compare_digest(supplied[7:], api_token)
-            )
             origin = self.headers.get("Origin", "")
             host = self.headers.get("Host", "")
             same_origin_browser = (
@@ -329,8 +322,8 @@ def _serve_deterministic(host: str, port: int) -> int:
                 and origin in {f"https://{host}", f"http://{host}"}
                 and self.headers.get("Sec-Fetch-Site") == "same-origin"
             )
-            if not bearer_ok and not same_origin_browser:
-                self._send(401, b'{"error":"valid bearer token required"}', "application/json")
+            if self.path == "/api/chat" and not same_origin_browser:
+                self._send(401, b'{"error":"same-origin browser request required"}', "application/json")
                 return
 
             try:

@@ -74,7 +74,6 @@ handle provider or Sprite API tokens. For a local web session, configure the
 Gemini and Sprite credentials in the server environment:
 
 ```bash
-export REUSECODE_API_TOKEN="$(openssl rand -hex 32)"
 export SPRITE_TOKEN="<your Sprites API token>"
 export GOOGLE_API_KEY="<your Gemini API key>"
 reusecode web --engine builtin --host 0.0.0.0 --port 8090
@@ -88,13 +87,12 @@ From a coding agent or another service, send:
 
 ```bash
 curl http://localhost:8090/api/run \
-  -H "Authorization: Bearer $REUSECODE_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"idea":"A Python package for parsing CSV files","implement":false}'
 ```
 
-`GET /healthz` is a simple health check. `POST /api/run` requires the caller
-bearer token and returns the deterministic research report. Browser chat uses
+`GET /healthz` is a simple health check. `POST /api/run` is currently unauthenticated
+and returns the deterministic research report. Browser chat uses
 same-origin requests and never receives server secrets. The chat response
 streams its tool activity over Server-Sent Events.
 
@@ -211,15 +209,11 @@ is used from that Sprite.
 
 Set these values as Fly Machine secrets. `GOOGLE_API_KEY` is the Gemini API
 credential, and `SPRITE_TOKEN` lets the controller invoke the Sprite. Set
-`REUSECODE_API_TOKEN` only if you also want to expose the bearer-authenticated
-JSON API to external coding-agent clients. The browser page does not prompt for
-or store any API token. The default model is `google:gemini-3.8-flash`;
+The browser page does not prompt for or store any API token. The default model is `google:gemini-3.8-flash`;
 `REUSECODE_MODEL` can select another Pydantic AI model identifier.
 
 ```bash
 fly secrets set GOOGLE_API_KEY="<Gemini API key>" SPRITE_TOKEN="<Sprites API token>" --app reusecode
-# Optional: authenticate external POST /api/run clients with a bearer token.
-fly secrets set REUSECODE_API_TOKEN="<long-random-caller-token>" --app reusecode
 fly deploy
 ```
 
@@ -324,7 +318,7 @@ Sprite auth.
 ### Running locally
 
 Run the web service on your development machine and have it control a Sprite by
-setting `REUSECODE_API_TOKEN` and `SPRITE_TOKEN`, then start
+setting `SPRITE_TOKEN` and `GOOGLE_API_KEY`, then start
 `reusecode web --engine builtin --host 127.0.0.1 --port 8090`. API calls and the
 browser interface use the Sprite. For direct local research without a Sprite,
 run `reusecode run "<idea>"` instead.

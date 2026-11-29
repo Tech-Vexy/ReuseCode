@@ -9,9 +9,6 @@
 #
 # Required runtime secrets for the web coding agent:
 #   fly secrets set GOOGLE_API_KEY="<gemini-api-key>" SPRITE_TOKEN="<sprites-api-token>"
-# Optional bearer token for external POST /api/run clients:
-#   fly secrets set REUSECODE_API_TOKEN="<caller-token>"
-#
 # Optional: REUSECODE_SPRITE_NAME (default: reusecode)
 
 app = "reusecode"
