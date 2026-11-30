@@ -9,13 +9,13 @@ from __future__ import annotations
 from reusecode.discovery.inspection import shallow_inspect, targeted_inspect
 from reusecode.discovery.metadata import fetch_metadata
 from reusecode.discovery.search import decompose_idea
-from reusecode.evaluation.evidence import classify_features, _code_only
-from reusecode.schemas import FeatureRequirement, IdeaSpec, InspectionResult
+from reusecode.evaluation.evidence import _code_only, classify_features
+from reusecode.schemas import FeatureRequirement, IdeaSpec, InspectionResult, Priority
 
 from .conftest import IDEA
 
 
-def _spec(*names_and_priorities: tuple[str, str]) -> IdeaSpec:
+def _spec(*names_and_priorities: tuple[str, Priority]) -> IdeaSpec:
     return IdeaSpec(
         raw_idea="test",
         features=[FeatureRequirement(name=n, priority=p) for n, p in names_and_priorities],

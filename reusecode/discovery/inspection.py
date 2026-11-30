@@ -81,7 +81,10 @@ def _extract_commands(readme: str) -> tuple[str, str]:
             match = re.search(pattern, text)
             if match:
                 (build_cmds if match.group(0).startswith(("cargo build", "make")) else install_cmds).append(match.group(0))
-    dedupe = lambda items: list(dict.fromkeys(items))[:8]
+
+    def dedupe(items: list[str]) -> list[str]:
+        return list(dict.fromkeys(items))[:8]
+
     return "; ".join(dedupe(install_cmds)), "; ".join(dedupe(build_cmds))
 
 

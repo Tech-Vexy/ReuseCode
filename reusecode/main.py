@@ -13,10 +13,9 @@ import asyncio
 import json
 import os
 import sys
-from pathlib import Path
 
 from .agent import ReuseCodeAgent
-from .config import Settings, WorkspacePaths
+from .config import WorkspacePaths
 from .schemas import RunReport
 
 __all__ = ["cli", "main", "format_report"]
@@ -202,7 +201,6 @@ def _cmd_web(args: argparse.Namespace) -> int:
                 return 1
             print(f"[info] Pydantic AI web UI unavailable ({exc}); using the built-in chat interface.")
         else:
-            import uvicorn
 
             print(f"ReuseCode (Pydantic AI web UI) running at http://{args.host}:{args.port}")
             uvicorn.run(app, host=args.host, port=args.port, log_level="info")

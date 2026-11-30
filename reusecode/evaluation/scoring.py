@@ -7,7 +7,7 @@ is derived from a stated input, and the rationale lists what was found.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from ..discovery.inspection import COPYLEFT
 from ..schemas import (
@@ -74,8 +74,8 @@ def _activity_score(metadata: RepoMetadata) -> float:
         return 0.0
     pushed = metadata.pushed_at
     if pushed.tzinfo is None:
-        pushed = pushed.replace(tzinfo=timezone.utc)
-    age_days = max(0, (datetime.now(timezone.utc) - pushed).days)
+        pushed = pushed.replace(tzinfo=UTC)
+    age_days = max(0, (datetime.now(UTC) - pushed).days)
     base = max(0.0, 1.0 - age_days / 1095.0)
     if metadata.latest_release:
         base = min(1.0, base + 0.1)
@@ -213,7 +213,6 @@ def decide_verdict(
 
     has_implementation = strongest in {"SOURCE", "TEST", "EXECUTION"}
     risks: list[str] = []
-    next_steps: list[str] = []
 
     if not inspection.tree and not inspection.readme_excerpt:
         return (

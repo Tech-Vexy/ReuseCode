@@ -15,8 +15,8 @@ from __future__ import annotations
 import json
 import re
 import sys
-import time
 from pathlib import Path
+from typing import Any
 
 from .config import Settings, WorkspacePaths
 from .connectors.github import ConnectorStatus, GitHubConnector, build_connector
@@ -89,7 +89,7 @@ def parse_pytest_counts(output: str) -> tuple[int, int]:
 
 def _pack(payload: object) -> str:
     if hasattr(payload, "model_dump_json"):
-        return payload.model_dump_json(indent=2)  # type: ignore[no-any-return]
+        return payload.model_dump_json(indent=2)
     return json.dumps(payload, indent=2, default=str)
 
 
@@ -475,11 +475,12 @@ def _count_repo_lines(root: str | Path) -> int:
     return total
 
 
-def build_agent(model: object | None = None) -> object:
+def build_agent(model: str | None = None) -> Any:
     """Build the Pydantic AI agent around :class:`ReuseCodeAgent`'s tools.
 
-    Imported lazily so that the rest of ReuseCode works without the optional
-    ``pydantic-ai`` dependency installed.
+    Returns ``Any`` because ``pydantic-ai`` is an optional dependency: the caller
+    handles an ``ImportError``-turned-``RuntimeError`` below, so the concrete
+    ``Agent`` type is intentionally not imported here.
     """
     try:
         from pydantic_ai import Agent, RunContext
@@ -498,52 +499,52 @@ def build_agent(model: object | None = None) -> object:
 
     settings = Settings.from_env()
     agent = Agent(
-        model or settings.model_name,
+        model if model is not None else settings.model_name,
         deps_type=ReuseCodeAgent,
         instructions=AGENT_INSTRUCTIONS,
     )
 
     @agent.tool
-    async def verify_connector(ctx: "RunContext[ReuseCodeAgent]") -> str:
+    async def verify_connector(ctx: RunContext[ReuseCodeAgent]) -> str:
         """Verify the Sprites GitHub Connector and which routes it forwards."""
         return _pack(await ctx.deps.verify_connector())
 
     @agent.tool
-    async def search_repos(ctx: "RunContext[ReuseCodeAgent]", idea: str) -> str:
+    async def search_repos(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
         """Decompose an idea and discover candidate GitHub repositories."""
         spec, discovery = await ctx.deps.search_repos(idea)
         return _pack({"spec": spec.model_dump(), "discovery": discovery.model_dump()})
 
     @agent.tool
-    async def repo_info(ctx: "RunContext[ReuseCodeAgent]", full_name: str) -> str:
+    async def repo_info(ctx: RunContext[ReuseCodeAgent], full_name: str) -> str:
         """Retrieve metadata for a repository (stars, licence, activity, commit)."""
         return _pack(await ctx.deps.repo_info(full_name))
 
     @agent.tool
-    async def inspect_repo(ctx: "RunContext[ReuseCodeAgent]", full_name: str, deep: bool = False, idea: str = "") -> str:
+    async def inspect_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, deep: bool = False, idea: str = "") -> str:
         """Inspect repository structure and files. Set deep=True for targeted source reading."""
         spec = decompose_idea(idea) if idea else None
         return _pack(await ctx.deps.inspect_repo(full_name, deep=deep, spec=spec))
 
     @agent.tool
-    async def score_repo(ctx: "RunContext[ReuseCodeAgent]", full_name: str, idea: str) -> str:
+    async def score_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str) -> str:
         """Evaluate feature coverage and suitability for a repository, including a verdict."""
         spec = decompose_idea(idea)
         return _pack(await ctx.deps.score_repo(full_name, spec))
 
     @agent.tool
-    def clone_repo(ctx: "RunContext[ReuseCodeAgent]", full_name: str) -> str:
+    def clone_repo(ctx: RunContext[ReuseCodeAgent], full_name: str) -> str:
         """Clone a repository into the Sprite workspace (only after a verdict)."""
         return _pack(ctx.deps.clone_repo(full_name))
 
     @agent.tool
-    def run_project(ctx: "RunContext[ReuseCodeAgent]", command: str) -> str:
+    def run_project(ctx: RunContext[ReuseCodeAgent], command: str) -> str:
         """Execute an approved build/test command (space-separated) in the cloned project."""
         args = command.split()
         return _pack(ctx.deps.run_project(args, ctx.deps.paths.clone_dir))
 
     @agent.tool
-    def implement_gap(ctx: "RunContext[ReuseCodeAgent]", full_name: str, idea: str) -> str:
+    def implement_gap(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str) -> str:
         """Implement the highest-priority unmet requirement in the forked repository."""
         spec = decompose_idea(idea)
         evaluation = ctx.deps._evaluations.get(full_name)
@@ -553,7 +554,7 @@ def build_agent(model: object | None = None) -> object:
         return _pack({"written": written, "edits": [e.model_dump() for e in edits]})
 
     @agent.tool
-    async def save_memory(ctx: "RunContext[ReuseCodeAgent]", idea: str) -> str:
+    async def save_memory(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
         """Persist research findings for an idea as local JSON."""
         spec = decompose_idea(idea)
         discovery = await discover(ctx.deps.connector, spec, ctx.deps.settings)
@@ -561,7 +562,7 @@ def build_agent(model: object | None = None) -> object:
         return _pack({"paths": paths})
 
     @agent.tool
-    async def generate_report(ctx: "RunContext[ReuseCodeAgent]", idea: str) -> str:
+    async def generate_report(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
         """Write REUSE_PLAN.md for the evaluations gathered so far."""
         spec = decompose_idea(idea)
         evaluations = list(ctx.deps._evaluations.values())

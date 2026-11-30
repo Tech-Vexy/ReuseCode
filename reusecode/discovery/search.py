@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from ..config import Settings
 from ..connectors.github import ConnectorError, GitHubConnector, parse_repo_metadata
@@ -142,8 +142,8 @@ def _recency_score(pushed_at: datetime | None) -> float:
     if pushed_at is None:
         return 0.0
     if pushed_at.tzinfo is None:
-        pushed_at = pushed_at.replace(tzinfo=timezone.utc)
-    age_days = max(0, (datetime.now(timezone.utc) - pushed_at).days)
+        pushed_at = pushed_at.replace(tzinfo=UTC)
+    age_days = max(0, (datetime.now(UTC) - pushed_at).days)
     return max(0.0, 1.0 - age_days / 1095.0)  # fades to 0 over ~3 years
 
 

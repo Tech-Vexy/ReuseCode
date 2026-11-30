@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from reusecode.discovery.inspection import (
     is_safe_relpath,
     shallow_inspect,

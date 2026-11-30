@@ -330,7 +330,7 @@ def _repo(
     full_name: str,
     description: str,
     *,
-    language: str,
+    language: str | None,
     stars: int,
     license_id: str | None,
     pushed_at: str,

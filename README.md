@@ -1,5 +1,7 @@
 # ReuseCode
 
+[![CI](https://github.com/Tech-Vexy/ReuseCode/actions/workflows/ci.yml/badge.svg)](https://github.com/Tech-Vexy/ReuseCode/actions/workflows/ci.yml)
+
 > Stop generating what already exists. Find it, understand it, reuse it, and build only what is missing.
 
 ReuseCode is a **reuse-first software engineering agent**. Given a natural-language
@@ -87,10 +89,12 @@ reusecode web --port 8090               # Pydantic AI web UI when available, els
 reusecode web --engine builtin --offline
 ```
 
-### Tests
+### Tests, lint and types
 
 ```bash
-.venv/bin/python -m pytest -q           # fully offline: 44 tests, no network or credentials
+.venv/bin/python -m pytest -q           # fully offline: 64 tests, no network or credentials
+.venv/bin/ruff check .                  # lint
+.venv/bin/mypy                          # type-check
 ```
 
 ---
@@ -218,3 +222,9 @@ gateway URL as a runtime secret (never hardcode it):
 ```bash
 fly secrets set REUSECODE_GITHUB_GATEWAY_URL="https://<gateway-host>"
 ```
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

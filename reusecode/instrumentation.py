@@ -56,7 +56,7 @@ class Stopwatch:
         self.elapsed = 0.0
         self._start = 0.0
 
-    def __enter__(self) -> "Stopwatch":
+    def __enter__(self) -> Stopwatch:
         self._start = time.perf_counter()
         return self
 

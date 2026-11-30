@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import re
 
-from ..schemas import EvidenceType, FeatureFit, FeatureRequirement, InspectionResult
 from ..discovery.inspection import _feature_keywords
+from ..schemas import EvidenceType, FeatureFit, FeatureRequirement, InspectionResult
 
 __all__ = ["classify_feature", "classify_features", "evidence_summary", "keyword_map"]
 

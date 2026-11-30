@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -77,18 +77,18 @@ class MemoryStore:
         path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return path
 
-    def _read_json(self, path: Path) -> Any | None:
+    def _read_json(self, path: Path) -> dict[str, Any] | None:
         if not path.exists():
             return None
         return json.loads(path.read_text(encoding="utf-8"))
 
     # -- ideas -------------------------------------------------------------
     def save_idea(self, spec: IdeaSpec) -> Path:
-        payload = _dump(spec) | {"saved_at": datetime.now(timezone.utc).isoformat()}
+        payload = _dump(spec) | {"saved_at": datetime.now(UTC).isoformat()}
         return self._write_json(self.paths.ideas_dir / f"{slugify(spec.title)}.json", payload)
 
     def list_ideas(self) -> list[dict[str, Any]]:
-        return [self._read_json(p) for p in sorted(self.paths.ideas_dir.glob("*.json"))]
+        return [item for p in sorted(self.paths.ideas_dir.glob("*.json")) if (item := self._read_json(p))]
 
     # -- discovery ---------------------------------------------------------
     def save_discovery(self, result: DiscoveryResult) -> Path:
@@ -127,7 +127,7 @@ class MemoryStore:
                     "commit_sha": meta.get("commit_sha"),
                     "pushed_at": meta.get("pushed_at"),
                     "license_spdx": meta.get("license_spdx"),
-                    "cached_at": datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat(),
+                    "cached_at": datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).isoformat(),
                 }
             )
         return index
@@ -146,4 +146,8 @@ class MemoryStore:
         return self._write_json(self.paths.memory_dir / "metrics" / name, _dump(metrics))
 
     def list_metrics(self) -> list[dict[str, Any]]:
-        return [self._read_json(p) for p in sorted((self.paths.memory_dir / "metrics").glob("*.json"))]
+        return [
+            item
+            for p in sorted((self.paths.memory_dir / "metrics").glob("*.json"))
+            if (item := self._read_json(p))
+        ]

@@ -167,5 +167,5 @@ class Settings(BaseModel):
         }
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         return cls()
