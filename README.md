@@ -274,23 +274,35 @@ When you are finished, run `reusecode sprite destroy` to release the Sprite
 ### Pydantic AI Harness capabilities (SpritesSandbox + Coder)
 
 The conversational agent can also be built on the official
-[Pydantic AI Harness Sprites sandbox](https://pydantic.dev/docs/ai/harness/sprites-sandbox/).
+[Pydantic AI Harness Sprites sandbox](https://ai.pydantic.dev/harness/sprites-sandbox/).
 `build_sprite_agent()` composes three capabilities:
 
 - `SpritesSandbox` supplies a persistent Fly.io Sprite as the run's workspace,
   so every shell and file tool runs in the Sprite (via `ctx.workspace`) instead
-  of on this machine. It authenticates with `SPRITE_TOKEN`.
+  of on this machine. It authenticates with `SPRITE_TOKEN`. Pass `client=` (a
+  `sprites.AsyncSpritesClient`) to share one connection across runs on the same
+  event loop.
 - `Coder` contributes the shell and file tools (`shell`, `read_file`,
   `write_file`, `edit_file`, `list_files`, `grep`) that operate on that
-  workspace. `repo_context=False` creates the Sprite on the first tool call
-  rather than eagerly.
-- a `Hooks` capability deletes the Sprite in an `on_run_error` hook, because a
-  failed run returns no result and the Sprite would otherwise keep billing.
+  workspace. `repo_context=False` defers Sprite creation to the first tool call.
+- A `Hooks` capability (from `pydantic_ai.capabilities`) deletes the Sprite in
+  an `on_run_error` hook with the correct signature
+  `(ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]`,
+  because a failed run returns no result and the Sprite would otherwise keep
+  billing.
 
 The workspace defaults to `/home/sprite/reusecode` (override with
 `REUSECODE_HARNESS_WORKING_DIR`): Sprites run commands as the non-root `sprite`
-user, whose home is `/home/sprite`. Files get `authority='none'` because the
-workspace holds cloned third-party repositories, whose text is untrusted.
+user, whose home is `/home/sprite`. The workspace-level `authority` is `'none'`
+because it holds cloned third-party repositories whose text is untrusted, but
+`path_authority` grants `'operator'` trust to the ReuseCode source directory
+(`REUSECODE_SPRITE_REMOTE_DIR`, default `/work/reusecode`) where only
+application-controlled files live.
+
+**Multi-turn Sprite reuse:** the `done` SSE event from `/api/chat` includes a
+`workspace_ref` field (`{provider, id}`). Pass it back in the next chat request
+body to reattach to the same Sprite without resending the full message history.
+The message history also carries the ref, so either mechanism works.
 
 Requires the `agent` extra, which pulls in `pydantic-ai-harness[coder,sprites]`:
 

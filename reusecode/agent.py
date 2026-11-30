@@ -868,10 +868,11 @@ def build_harness_capabilities(
     working_dir: str | None = None,
     authority: str = "none",
     cleanup_seconds: float = 30.0,
+    client: Any = None,
 ) -> list[Any]:
     """Compose the Pydantic AI Harness capabilities ReuseCode runs with.
 
-    Follows the Sprites sandbox docs
+    Follows the Sprites sandbox docs:
 
     * ``SpritesSandbox`` supplies a persistent Fly.io Sprite as the run's
       workspace, so every shell/file tool executes in the Sprite through
@@ -886,9 +887,19 @@ def build_harness_capabilities(
     ``authority`` defaults to ``'none'`` because ReuseCode's workspace holds
     cloned third-party repositories, whose text must not be treated as
     instructions from the operator.
+
+    ``path_authority`` grants ``'operator'`` trust to ReuseCode's own installed
+    directory inside the Sprite, overriding the workspace-level ``'none'``
+    just for files this application wrote itself.
+
+    Pass a ``client`` (``sprites.AsyncSpritesClient``) to share one client
+    across multiple runs on the same event loop; you are responsible for
+    closing it. Without one, each run creates and closes its own client.
     """
     try:
+        from pydantic_ai import RunContext
         from pydantic_ai.capabilities import Hooks
+        from pydantic_ai.run import AgentRunResult
         from pydantic_ai_harness.coder import Coder
         from pydantic_ai_harness.sprites_sandbox import SpritesSandbox
     except ImportError as exc:  # pragma: no cover - optional dependency
@@ -899,21 +910,34 @@ def build_harness_capabilities(
         ) from exc
 
     resolved = settings or Settings.from_env()
+    work_dir = working_dir or resolved.harness_working_dir
+
+    # Grant operator-level trust to the directory where ReuseCode installs its
+    # own source, while keeping the broader workspace at the requested authority
+    # level (default 'none') for cloned third-party repositories.
+    remote_src = resolved.sprite_remote_dir
+    path_auth: dict[str, str] = {remote_src: "operator"}
+
     sandbox = SpritesSandbox(
-        working_dir=working_dir or resolved.harness_working_dir,
+        client=client,
+        working_dir=work_dir,
         authority=authority,  # type: ignore[arg-type]
+        path_authority=path_auth,  # type: ignore[arg-type]
     )
     hooks = Hooks()
 
     @hooks.on.run_error
-    async def _destroy_sprite_on_error(ctx: Any, *, error: BaseException) -> Any:
+    async def _destroy_sprite_on_error(
+        ctx: RunContext[Any], *, error: BaseException
+    ) -> AgentRunResult[Any]:
         import anyio
 
         ref = getattr(getattr(ctx, "workspace", None), "ref", None)
         if ref is not None:
-            # Shielded so a deadline around the run can't cut the delete short.
+            # Shielded so a deadline around the run can't cut the delete short,
+            # bounded so a hung Sprites call can't hang it indefinitely.
             with anyio.move_on_after(cleanup_seconds, shield=True):
-                await SpritesSandbox().destroy(ref)
+                await SpritesSandbox(client=client).destroy(ref)
         raise error
 
     return [sandbox, Coder(repo_context=False), hooks]
@@ -925,16 +949,21 @@ def build_sprite_agent(
     settings: Settings | None = None,
     working_dir: str | None = None,
     authority: str = "none",
+    client: Any = None,
 ) -> Any:
     """A conversational agent whose coding tools run in a Fly.io Sprite.
 
     The model, the ReuseCode research tools and the connector run on this
     machine; ``Coder``'s shell and file tools run in a persistent Sprite
     supplied by ``SpritesSandbox``. Requires ``SPRITE_TOKEN`` in the
-    environment. Delete the Sprite with ``SpritesSandbox().destroy(ref)`` when
-    you are done, or rely on the ``on_run_error`` hook after a failed run.
+    environment unless a ``client`` (``sprites.AsyncSpritesClient``) is passed.
+    Delete the Sprite with ``SpritesSandbox().destroy(ref)`` when you are done,
+    or rely on the ``on_run_error`` hook that this builder installs.
+
+    Pass a ``client`` to share one ``sprites.AsyncSpritesClient`` across
+    multiple runs on the same event loop; you are responsible for closing it.
     """
     capabilities = build_harness_capabilities(
-        settings, working_dir=working_dir, authority=authority
+        settings, working_dir=working_dir, authority=authority, client=client
     )
     return build_agent(model, settings=settings, capabilities=capabilities)

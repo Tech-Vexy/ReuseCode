@@ -3,40 +3,50 @@
 # The Machine hosts the authenticated coding-agent API. Each request is
 # dispatched to the named Sprite, where GitHub connector access is available.
 #
-# Deploy with:
+# Deploy:
 #   fly deploy
 # Change `app` to a globally-unique name before deploying.
 #
-# Required runtime secrets for the web coding agent:
+# Required runtime secrets (set once, stored in Fly's secret store):
 #   fly secrets set GOOGLE_API_KEY="<gemini-api-key>" SPRITE_TOKEN="<sprites-api-token>"
-# Optional: REUSECODE_SPRITE_NAME (default: reusecode)
+#
+# Optional overrides:
+#   REUSECODE_SPRITE_NAME  — Sprite name (default: reusecode)
+#   REUSECODE_MODEL        — Pydantic AI model string (default: google:gemini-3.8-flash)
+#   REUSECODE_AGENT_MODEL  — Override model for the conversational agent only
 
 app = "reusecode"
 primary_region = "iad"
 
 [build]
-  # Build from the Dockerfile in the repository root.
   dockerfile = "Dockerfile"
 
 [env]
-  # Documented runtime workspace inside the machine.
-  REUSECODE_ROOT = "/work"
-  REUSECODE_MODEL = "google:gemini-3.8-flash"
+  # Agent workspace root inside the Machine (not the Sprite).
+  REUSECODE_ROOT   = "/work"
+  REUSECODE_MODEL  = "google:gemini-3.8-flash"
+  # The harness agent's working directory inside the Sprite.
+  # Sprites run commands as the non-root `sprite` user; home is /home/sprite.
+  REUSECODE_HARNESS_WORKING_DIR = "/home/sprite/reusecode"
 
 [http_service]
   # The container binds 0.0.0.0:8080; Fly proxies public HTTPS to this port.
   internal_port = 8080
-  force_https = true
-  # Scale to zero when idle and start on demand.
-  auto_stop_machines = "stop"
+  force_https   = true
+  # Suspend (memory-preserving) rather than stop so the Machine wakes faster.
+  auto_stop_machines  = "suspend"
   auto_start_machines = true
   min_machines_running = 0
-  processes = ["app"]
 
-  # Health check for the web service.
   [[http_service.checks]]
-    interval = "30s"
-    timeout = "5s"
-    grace_period = "10s"
-    method = "GET"
-    path = "/healthz"
+    interval     = "30s"
+    timeout      = "5s"
+    grace_period = "15s"
+    method       = "GET"
+    path         = "/healthz"
+
+[[vm]]
+  # 1 shared CPU, 512 MB RAM is sufficient for the controller; heavy work runs
+  # inside the Sprite, not here.
+  size   = "shared-cpu-1x"
+  memory = "512mb"

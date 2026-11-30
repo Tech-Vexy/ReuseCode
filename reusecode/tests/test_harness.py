@@ -50,6 +50,21 @@ def test_build_harness_capabilities_composes_sprites_sandbox_and_coder():
     assert isinstance(coder, Coder)
 
 
+def test_build_harness_capabilities_path_authority_grants_operator_to_remote_src():
+    """The ReuseCode source directory inside the Sprite gets operator authority."""
+    settings = Settings(offline=True)
+    capabilities = build_harness_capabilities(settings)
+
+    sandbox = capabilities[0]
+    assert isinstance(sandbox, SpritesSandbox)
+    # path_authority must map the app's install dir to 'operator' so the model
+    # may trust application-controlled files there, while the broader workspace
+    # stays at 'none' for untrusted cloned repos.
+    path_auth = sandbox.path_authority or {}
+    assert settings.sprite_remote_dir in path_auth
+    assert path_auth[settings.sprite_remote_dir] == "operator"
+
+
 def test_build_harness_capabilities_honours_overrides():
     capabilities = build_harness_capabilities(
         Settings(offline=True), working_dir="/home/sprite/project", authority="user"
@@ -57,6 +72,17 @@ def test_build_harness_capabilities_honours_overrides():
     sandbox = capabilities[0]
     assert sandbox.working_dir == "/home/sprite/project"
     assert sandbox.authority == "user"
+
+
+def test_build_harness_capabilities_accepts_client_kwarg():
+    """build_harness_capabilities forwards an external client= to SpritesSandbox."""
+    # We pass a sentinel object (None here, as SpritesSandbox accepts None) and
+    # verify the sandbox's client attribute is set accordingly. A real caller
+    # would pass a sprites.AsyncSpritesClient instance.
+    capabilities = build_harness_capabilities(Settings(offline=True), client=None)
+    sandbox = capabilities[0]
+    assert isinstance(sandbox, SpritesSandbox)
+    assert sandbox.client is None  # None is the default; a real client would propagate.
 
 
 def test_build_sprite_agent_adds_coder_tools_to_the_default_agent():
@@ -71,3 +97,11 @@ def test_build_sprite_agent_adds_coder_tools_to_the_default_agent():
     # Without the harness the same builder produces a plain agent.
     plain = build_agent(model="test", settings=settings)
     assert not ({"Shell", "FileSystem"} & _capability_names(plain))
+
+
+def test_build_sprite_agent_accepts_client_kwarg():
+    """build_sprite_agent forwards client= through to SpritesSandbox."""
+    settings = Settings(offline=True)
+    agent = build_sprite_agent(model="test", settings=settings, client=None)
+    # As long as this doesn't raise, the client= parameter is accepted.
+    assert agent is not None

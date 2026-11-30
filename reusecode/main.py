@@ -193,7 +193,9 @@ async def _run_sprite_pipeline(idea: str, *, implement: bool) -> RunReport:
         await client.aclose()
 
 
-async def _run_sprite_agent(message: str, message_history: str = "") -> dict:
+async def _run_sprite_agent(
+    message: str, message_history: str = "", workspace_ref: dict | None = None
+) -> dict:
     """Run one Gemini coding-agent turn inside the configured Sprite."""
     from .sprites import SpritesError
 
@@ -228,7 +230,12 @@ async def _run_sprite_agent(message: str, message_history: str = "") -> dict:
                 "GOOGLE_API_KEY": gemini_key,
                 "REUSECODE_MODEL": settings.agent_model or settings.model_name,
                 "REUSECODE_CHAT_REQUEST": json.dumps(
-                    {"message": message, "message_history": message_history}, separators=(",", ":")
+                    {
+                        "message": message,
+                        "message_history": message_history,
+                        "workspace_ref": workspace_ref,
+                    },
+                    separators=(",", ":"),
                 ),
                 "REUSECODE_ROOT": "/work",
                 "REUSECODE_OFFLINE": "0",
@@ -265,8 +272,19 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
         try:
             history_json = request.get("message_history", "")
             history = ModelMessagesTypeAdapter.validate_json(history_json) if history_json else None
+            # When a workspace_ref is supplied, pass it so the harness agent
+            # reattaches to the existing Sprite instead of creating a new one.
+            workspace_ref_data = request.get("workspace_ref")
+            workspace_kwarg: dict = {}
+            if workspace_ref_data and isinstance(workspace_ref_data, dict):
+                try:
+                    from pydantic_ai.workspaces import WorkspaceRef
+
+                    workspace_kwarg["workspace"] = WorkspaceRef(**workspace_ref_data)
+                except Exception:
+                    pass  # Ignore malformed refs; fall through to a fresh Sprite.
             agent = build_agent()
-            result = await agent.run(message, deps=deps, message_history=history)
+            result = await agent.run(message, deps=deps, message_history=history, **workspace_kwarg)
             tool_calls: list[str] = []
             for model_message in result.new_messages():
                 for part in model_message.parts:
@@ -274,11 +292,20 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                         name = getattr(part, "tool_name", "")
                         if name and name not in tool_calls:
                             tool_calls.append(name)
-            return {
+            # Expose the workspace ref so the next turn can reuse the same
+            # Sprite without carrying the full message history.
+            workspace_ref = getattr(getattr(result, "workspace", None), "ref", None)
+            response: dict = {
                 "response": str(result.output),
                 "message_history": result.all_messages_json().decode("utf-8"),
                 "tool_calls": tool_calls,
             }
+            if workspace_ref is not None:
+                response["workspace_ref"] = {
+                    "provider": getattr(workspace_ref, "provider", "sprites"),
+                    "id": getattr(workspace_ref, "id", str(workspace_ref)),
+                }
+            return response
         finally:
             await deps.aclose()
 
@@ -372,6 +399,10 @@ def _make_handler(page: str):
             if not isinstance(history, str) or len(history) > 900_000:
                 self._send(400, b'{"error":"message_history must be a string under 900000 characters"}', "application/json")
                 return
+            workspace_ref = payload.get("workspace_ref")
+            if workspace_ref is not None and not isinstance(workspace_ref, dict):
+                self._send(400, b'{"error":"workspace_ref must be an object"}', "application/json")
+                return
 
             # The browser chat is a real multi-turn Gemini agent. Gemini and
             # all coding tools run inside the Sprite; Fly keeps the API key in
@@ -405,7 +436,7 @@ def _make_handler(page: str):
                 heartbeat_thread = Thread(target=heartbeat, daemon=True)
                 heartbeat_thread.start()
                 try:
-                    result = asyncio.run(_run_sprite_agent(message, history))
+                    result = asyncio.run(_run_sprite_agent(message, history, workspace_ref))
                 finally:
                     heartbeat_stop.set()
                     heartbeat_thread.join(timeout=1)
