@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -32,10 +33,13 @@ __all__ = [
     "run_command",
     "scan_for_dangers",
     "has_executable",
+    "detect_test_command",
+    "parse_test_counts",
 ]
 
 DEFAULT_ALLOWLIST = frozenset(
     {
+        "git",
         "python", "python3", "pytest", "pip", "uv", "pip3",
         "node", "npm", "npx", "yarn", "pnpm",
         "go", "cargo", "rustc", "make",
@@ -175,3 +179,82 @@ def run_command(
 
 def has_executable(name: str) -> bool:
     return shutil.which(name) is not None
+
+
+def detect_test_command(root: str | Path) -> list[str]:
+    """Pick the most plausible test command for a checkout.
+
+    ReuseCode evaluates arbitrary repositories, so hardcoding ``pytest`` would
+    mark every non-Python project as failing its baseline. This inspects the
+    checkout's manifests and returns the conventional test invocation for the
+    detected ecosystem, falling back to pytest (the most common case, and what
+    the generated gap patches target).
+    """
+    root = Path(root)
+    try:
+        names = {p.name for p in root.iterdir()}
+    except OSError:
+        names = set()
+
+    if "package.json" in names and has_executable("npm"):
+        return ["npm", "test", "--if-present"]
+    if "Cargo.toml" in names and has_executable("cargo"):
+        return ["cargo", "test"]
+    if "go.mod" in names and has_executable("go"):
+        return ["go", "test", "./..."]
+    # Python projects (and everything else) default to pytest - the generated
+    # gap patches are Python, and pytest is the most common test runner.
+    return [sys.executable, "-m", "pytest", "-q"]
+
+
+def parse_test_counts(output: str, command: list[str] | None = None) -> tuple[int, int]:
+    """Extract ``(passed, failed)`` counts from common test-runner outputs.
+
+    Supports pytest, cargo test, go test, and JS test runners (Jest/Vitest/Mocha).
+    Falls back to ``(0, 0)`` when no summary pattern matches.
+    """
+    exe = Path(command[0]).name if command else ""
+
+    if exe == "cargo":
+        passed = sum(int(m) for m in re.findall(r"test result:[^;]*?(\d+)\s+passed", output))
+        failed = sum(int(m) for m in re.findall(r"(\d+)\s+failed", output))
+        if passed or failed:
+            return passed, failed
+
+    if exe == "go":
+        passed = len(re.findall(r"^---\s+PASS:", output, re.MULTILINE))
+        failed = len(re.findall(r"^---\s+FAIL:", output, re.MULTILINE))
+        if passed or failed:
+            return passed, failed
+        # Without -v, go test prints package-level ok/FAIL lines.
+        pkg_ok = len(re.findall(r"^ok\s+\S+", output, re.MULTILINE))
+        pkg_fail = len(re.findall(r"^FAIL\s+\S+", output, re.MULTILINE))
+        if pkg_ok or pkg_fail:
+            return pkg_ok, pkg_fail
+
+    if exe in {"npm", "npx", "yarn", "pnpm", "node"}:
+        # Jest / Vitest: "Tests: 2 failed, 5 passed, 7 total"
+        m = re.search(r"Tests:\s*(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+passed)", output)
+        if m:
+            return int(m.group(2) or 0), int(m.group(1) or 0)
+        # Mocha / node --test
+        passed = 0
+        failed = 0
+        mp = re.search(r"(\d+)\s+passing", output)
+        mf = re.search(r"(\d+)\s+failing", output)
+        if mp or mf:
+            return int(mp.group(1) if mp else 0), int(mf.group(1) if mf else 0)
+
+    # Default / pytest: "6 passed, 1 failed, 2 errors in 0.10s"
+    passed = 0
+    failed = 0
+    match = re.search(r"(\d+)\s+passed", output)
+    if match:
+        passed = int(match.group(1))
+    match = re.search(r"(\d+)\s+failed", output)
+    if match:
+        failed = int(match.group(1))
+    match = re.search(r"(\d+)\s+error", output)
+    if match:
+        failed += int(match.group(1))
+    return passed, failed

@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 
 from ..config import Settings
 from ..schemas import RepoMetadata
+from .gateway import GATEWAY_LIST_URL, _extract_connector_gateway, discover_connector_gateway
 
 __all__ = [
     "ConnectorError",
@@ -44,8 +45,9 @@ __all__ = [
     "FixtureGitHubConnector",
     "build_connector",
     "parse_repo_metadata",
+    "discover_github_gateway",
+    "GATEWAY_LIST_URL",
 ]
-
 
 # Upper bound for a wait derived from GitHub's ``X-RateLimit-Reset`` header, so a
 # hostile or misconfigured value cannot stall a run for an unbounded time.
@@ -240,17 +242,17 @@ class _HttpConnector:
         return snapshot
 
     async def search_repositories(self, query: str, per_page: int = 8) -> list[dict[str, Any]]:
-        url = f"{self._base()}/search/repositories"
+        url = f"{await self._base()}/search/repositories"
         resp = await self._get(url, params={"q": query, "per_page": per_page, "sort": "stars", "order": "desc"})
         return list(resp.json().get("items") or [])
 
     async def get_repository(self, full_name: str) -> dict[str, Any]:
-        resp = await self._get(f"{self._base()}/repos/{full_name}")
+        resp = await self._get(f"{await self._base()}/repos/{full_name}")
         return dict(resp.json())
 
     async def list_tree(self, full_name: str, ref: str, recursive: bool = True) -> list[dict[str, Any]]:
         resp = await self._get(
-            f"{self._base()}/repos/{full_name}/git/trees/{ref}",
+            f"{await self._base()}/repos/{full_name}/git/trees/{ref}",
             params={"recursive": "1" if recursive else "0"},
         )
         return list(resp.json().get("tree") or [])
@@ -258,7 +260,7 @@ class _HttpConnector:
     async def get_file_text(self, full_name: str, path: str, ref: str | None = None) -> str | None:
         params = {"ref": ref} if ref else None
         try:
-            resp = await self._get(f"{self._base()}/repos/{full_name}/contents/{path}", params=params)
+            resp = await self._get(f"{await self._base()}/repos/{full_name}/contents/{path}", params=params)
         except ConnectorError:
             return None
         payload = resp.json()
@@ -274,44 +276,78 @@ class _HttpConnector:
 
     async def list_releases(self, full_name: str, per_page: int = 3) -> list[dict[str, Any]]:
         try:
-            resp = await self._get(f"{self._base()}/repos/{full_name}/releases", params={"per_page": per_page})
+            resp = await self._get(f"{await self._base()}/repos/{full_name}/releases", params={"per_page": per_page})
         except ConnectorError:
             return []
         return list(resp.json() or [])
 
-    def _base(self) -> str:
+    async def _base(self) -> str:
         raise NotImplementedError
 
     async def get_commit_sha(self, full_name: str, ref: str) -> str | None:
         try:
-            resp = await self._get(f"{self._base()}/repos/{full_name}/commits/{ref}")
+            resp = await self._get(f"{await self._base()}/repos/{full_name}/commits/{ref}")
         except ConnectorError:
             return None
         return resp.json().get("sha")
 
 
+def _extract_github_gateway(payload: Any) -> str | None:
+    """Pull the GitHub connector's gateway URL out of a ``gateway/list`` payload."""
+    return _extract_connector_gateway(payload, "github")
+
+
+async def discover_github_gateway(client: httpx.AsyncClient | None = None) -> str | None:
+    """Discover the GitHub connector's gateway URL from inside a Sprite.
+
+    Returns ``None`` when not running inside a Sprite (or when no GitHub
+    connector is granted), in which case callers should fall back to
+    ``REUSECODE_GITHUB_GATEWAY_URL``.
+    """
+    return await discover_connector_gateway("github", client=client)
+
+
 class SpritesGitHubConnector(_HttpConnector):
     """Routes GitHub requests through the Sprites Connector gateway.
 
-    The gateway URL is provided by the connector dashboard (see the "API Usage
-    example" shown on the connector detail page). Requests are forwarded with
-    the gateway's own credential; ReuseCode never stores a GitHub token here.
+    The gateway URL is resolved in order:
+
+    1. ``REUSECODE_GITHUB_GATEWAY_URL`` (explicit override, e.g. copied from the
+       connector detail page).
+    2. Auto-discovery via ``GET /v1/gateway/list`` - which only works when
+       ReuseCode itself runs inside a Sprite, since the gateway authenticates
+       the caller by Fly.io request signature.
+
+    ReuseCode never stores a GitHub token for this path; the gateway holds the
+    credential.
     """
 
     name = "sprites-gateway"
 
-    def _base(self) -> str:
-        base = self._settings.github_gateway_url
-        if base:
-            return base.rstrip("/")
+    def __init__(self, settings: Settings, *, client: httpx.AsyncClient | None = None) -> None:
+        super().__init__(settings, client=client)
+        self._gateway_cache: str | None = None
+        self._gateway_resolved = False
+
+    async def _base(self) -> str:
+        env_base = self._settings.github_gateway_url
+        if env_base:
+            return env_base.rstrip("/")
+        if not self._gateway_resolved:
+            self._gateway_resolved = True
+            self._gateway_cache = await discover_github_gateway(await self._aclient())
+        if self._gateway_cache:
+            return self._gateway_cache
         if self._settings.github_token:
-            # Local development: no gateway, but a personal token is available,
-            # so fall back to calling api.github.com directly.
+            # Local development: no gateway was discovered, but a personal token
+            # is available, so call api.github.com directly.
             return self._settings.github_api_base.rstrip("/")
         raise ConnectorError(
-            "No GitHub access is configured. Set REUSECODE_GITHUB_GATEWAY_URL (the "
-            "Sprites GitHub Connector gateway) or REUSECODE_GITHUB_TOKEN (local "
-            "development), or run with REUSECODE_OFFLINE=1."
+            "No GitHub connector gateway found. Either run ReuseCode inside a "
+            "Sprite with the GitHub connector granted (auto-discovery via "
+            "/v1/gateway/list), set REUSECODE_GITHUB_GATEWAY_URL to the "
+            "connector's gateway URL, set REUSECODE_GITHUB_TOKEN for local "
+            "development, or run with REUSECODE_OFFLINE=1."
         )
 
     async def verify(self) -> ConnectorStatus:
@@ -323,6 +359,9 @@ class SpritesGitHubConnector(_HttpConnector):
         try:
             await self.get_repository("octocat/Hello-World")
             status.reachable = True
+            # Gateway calls authenticate via the Sprite's request signature,
+            # not a token, so reachability implies authentication here.
+            status.authenticated = True
             status.routes["repos"] = True
         except ConnectorError as exc:
             return status.model_copy(update={"detail": str(exc), "rate_limit": self._rate_limit_snapshot()})

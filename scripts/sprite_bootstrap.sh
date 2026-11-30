@@ -2,21 +2,16 @@
 #
 # sprite_bootstrap.sh — bootstrap ReuseCode inside a Fly Sprite.
 #
-# Usage:
-#   REUSECODE_GITHUB_GATEWAY_URL="https://<gateway-host>" \
-#       sh scripts/sprite_bootstrap.sh
-#
-#   # or copy it into the Sprite and run it directly:
-#   chmod +x scripts/sprite_bootstrap.sh && ./scripts/sprite_bootstrap.sh
+# Usage inside a Fly Sprite:
+#   sh scripts/sprite_bootstrap.sh
 #
 # What it does:
 #   1. Ensures a Python >= 3.12 interpreter is available.
 #   2. Ensures `uv` is installed (installs it with pip if missing).
 #   3. Creates (or reuses) a virtual environment and installs the package with
 #      the `agent` extra (editable).
-#   4. Runs `reusecode verify`, which probes the Sprites GitHub Connector
-#      gateway. If REUSECODE_GITHUB_GATEWAY_URL is unset it prints a clear
-#      message and exits non-zero.
+#   4. Runs `reusecode verify`, which checks the GitHub connector granted to
+#      the Sprite through its access policy.
 #
 # It is idempotent and fully non-interactive: re-running it is safe.
 #
@@ -77,15 +72,18 @@ export VIRTUAL_ENV
 PATH="$VENV_DIR/bin:$PATH"
 export PATH
 
-log "installing reusecode[agent] (editable)"
-uv pip install -e ".[agent]"
+log "installing reusecode[agent,dev] (editable; includes test tooling for verification)"
+uv pip install -e ".[agent,dev]"
 
 # --- 4. Verify the GitHub connector -----------------------------------------
-if [ -z "${REUSECODE_GITHUB_GATEWAY_URL:-}" ]; then
-    die "REUSECODE_GITHUB_GATEWAY_URL is not set. Configure the Fly Sprites GitHub Connector first, then export its gateway URL (in a Fly Machine: fly secrets set REUSECODE_GITHUB_GATEWAY_URL=...) and re-run this script."
+# The GitHub connector is discovered from the Sprite identity; no gateway URL
+# or GitHub token is needed inside the Sprite.
+log "probing the GitHub connector..."
+if reusecode verify; then
+    log "connector probe passed."
+else
+    log "warning: connector probe did not pass - check that a GitHub connector is granted to this Sprite"
+    log "(Sprites dashboard -> Connectors -> access policy) and re-run 'reusecode verify'."
 fi
-
-log "probing the Sprites GitHub Connector at the configured gateway..."
-reusecode verify
 
 log "done."

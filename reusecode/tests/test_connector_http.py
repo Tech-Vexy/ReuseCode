@@ -110,23 +110,39 @@ async def test_verify_reports_rate_limit_headers():
     await client.aclose()
 
 
-def test_base_prefers_gateway_then_falls_back_to_direct_token():
+def _no_gateway_client() -> httpx.AsyncClient:
+    """A client whose gateway-list discovery finds no granted connectors."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"connections": []})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def test_base_prefers_gateway_then_falls_back_to_direct_token():
+    # An explicit gateway URL wins and never touches the network.
     gateway = SpritesGitHubConnector(_settings(github_gateway_url="https://gateway.test/"))
-    assert gateway._base() == "https://gateway.test"
+    assert await gateway._base() == "https://gateway.test"
 
+    # No gateway URL and discovery finds nothing: fall back to the direct token.
+    client = _no_gateway_client()
     direct = SpritesGitHubConnector(
-        _settings(github_gateway_url="", github_token="ghp_test", github_api_base="https://api.github.com")
+        _settings(github_gateway_url="", github_token="ghp_test", github_api_base="https://api.github.com"),
+        client=client,
     )
-    assert direct._base() == "https://api.github.com"
+    assert await direct._base() == "https://api.github.com"
+    await client.aclose()
 
 
-def test_base_raises_a_helpful_error_without_credentials():
-    connector = SpritesGitHubConnector(_settings(github_gateway_url="", github_token=None))
+async def test_base_raises_a_helpful_error_without_credentials():
+    client = _no_gateway_client()
+    connector = SpritesGitHubConnector(_settings(github_gateway_url="", github_token=None), client=client)
     with pytest.raises(ConnectorError) as excinfo:
-        connector._base()
+        await connector._base()
     message = str(excinfo.value)
     assert "REUSECODE_GITHUB_GATEWAY_URL" in message
     assert "REUSECODE_GITHUB_TOKEN" in message
+    await client.aclose()
 
 
 def test_retry_delay_honours_retry_after_header():

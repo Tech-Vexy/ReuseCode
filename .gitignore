@@ -20,6 +20,9 @@ htmlcov/
 # Runtime workspace artefacts (analysis/, memory/, project/, REUSE_PLAN.md)
 work/
 
+# Local Fly.io Sprite selection/configuration
+.sprite
+
 # Environment and credential files (never commit these)
 .env
 .env.*

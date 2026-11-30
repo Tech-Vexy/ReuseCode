@@ -55,44 +55,56 @@ Negation detection ("not yet implemented", "TODO", "planned") downgrades README 
 
 ## Quickstart
 
-Requirements: Python 3.12+, [`uv`](https://docs.astral.sh/uv/).
+Requirements: Python 3.12+, Git, and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-cd work
-uv venv && source .venv/bin/activate
-uv pip install -e ".[dev]"          # add ".[agent]" for the Pydantic AI conversational agent
+git clone https://github.com/Tech-Vexy/ReuseCode.git
+cd ReuseCode
+uv venv --python 3.12
+uv pip install --python .venv/bin/python -e ".[dev]"
+source .venv/bin/activate
 ```
 
-### Run entirely offline (no network, no credentials)
+The activation puts the `reusecode` command on your `PATH`. The `.[agent]` extra
+installs Pydantic AI and Google's Gemini SDK for the conversational coding agent.
+
+### Start the web service (recommended)
+
+Open <http://localhost:8090> for a multi-turn coding-agent workspace. Gemini
+and its research and coding tools run inside the Sprite. The browser does not
+handle provider or Sprite API tokens. For a local web session, configure the
+Gemini and Sprite credentials in the server environment:
 
 ```bash
-reusecode run "Offline-first school management system for a single school, built with \
-Python and SQLite. Needs student registration, role-based access control and academic reporting." \
-  --offline --root /tmp/rc-demo
+export SPRITE_TOKEN="<your Sprites API token>"
+export GOOGLE_API_KEY="<your Gemini API key>"
+reusecode web --engine builtin --host 0.0.0.0 --port 8090
 ```
 
-This produces a `REUSE_PLAN.md`, persists research memory as JSON, and runs a real
-fork-and-adapt: it clones a foundation into the workspace, verifies its baseline
-tests, implements the highest-priority missing feature, and re-runs the tests.
+The chat agent researches GitHub before implementation and keeps the complete
+conversation in the browser session. Ask it to compare or plan first; tell it
+when you want it to clone a selected foundation and change code.
 
-### Verify the GitHub connector
+From a coding agent or another service, send:
 
 ```bash
-reusecode verify                 # probes the Sprites GitHub Connector gateway routes
-reusecode verify --offline       # probes the bundled offline fixture backend
+curl http://localhost:8090/api/run \
+  -H "Content-Type: application/json" \
+  -d '{"idea":"A Python package for parsing CSV files","implement":false}'
 ```
 
-### Web chat (idea intake)
+`GET /healthz` is a simple health check. `POST /api/run` is currently unauthenticated
+and returns the deterministic research report. Browser chat uses
+same-origin requests and never receives server secrets. The chat response
+streams its tool activity over Server-Sent Events.
 
-```bash
-reusecode web --port 8090               # Pydantic AI web UI when available, else built-in chat
-reusecode web --engine builtin --offline
-```
+The optional Pydantic AI web UI is available with
+`reusecode web --engine pydantic-ai` when the `.[agent]` extra is installed.
 
 ### Tests, lint and types
 
 ```bash
-.venv/bin/python -m pytest -q           # fully offline: 64 tests, no network or credentials
+.venv/bin/python -m pytest -q           # fully offline: 100+ tests, no network or credentials
 .venv/bin/ruff check .                  # lint
 .venv/bin/mypy                          # type-check
 ```
@@ -142,20 +154,12 @@ evidence appendix.
 
 ## Connector & credentials
 
-ReuseCode talks to GitHub through the **Sprites GitHub Connector gateway**, which
-holds the credential — the Sprite never sees it. Configure:
-
-```bash
-export REUSECODE_GITHUB_GATEWAY_URL="<the gateway URL from the connector detail page>"
-```
-
-`reusecode verify` probes the routes ReuseCode actually depends on (`repos`,
-`search`, `trees`, `contents`, `releases`) and reports which ones the gateway
-forwards. A successful call to `api.github.com` outside the gateway does **not**
-establish that the connector works.
-
-For local development only, `REUSECODE_GITHUB_TOKEN` may be set for direct
-`api.github.com` calls; it is never written to disk.
+The web service is the controller: it authenticates to the Sprites control
+plane with `SPRITE_TOKEN`, then runs ReuseCode inside the configured Sprite.
+The Sprite discovers the GitHub connector granted in the Sprites dashboard
+through `/v1/gateway/list`; this setup needs no GitHub gateway URL or token. For
+direct local `reusecode run` commands outside a Sprite,
+`REUSECODE_GITHUB_TOKEN` may be used for GitHub API access.
 
 ## Safety
 
@@ -190,7 +194,7 @@ passed/failed and whether a working result was reached. The primary metric is
 
 All configuration is environment-driven; see [`config.py`](reusecode/config.py) for the
 full list (`REUSECODE_*`): search/query limits, inspection size and file caps, command
-timeout, model name and the `REUSECODE_OFFLINE` switch.
+timeout, model name, Sprite name and remote workspace directory.
 
 ---
 
@@ -200,28 +204,134 @@ committing resources to new implementations._
 
 ---
 
-## Deployment
+## Deployment — Fly.io Machines controlling Sprites
 
-ReuseCode ships with deployment assets for running inside a Fly.io Sprite or a Fly
-Machines app:
+Deploy the web service to a Fly Machine. The browser is the coding-agent
+interface; every Gemini turn, GitHub research action, repository clone, code
+edit and test runs inside the configured Sprite. The Sprite's GitHub Connector
+is used from that Sprite.
 
-- [`Dockerfile`](Dockerfile) — a `python:3.12-slim` image with `uv`, the `agent`
-  extra installed, a non-root user and a writable `/work` workspace. The default
-  command serves the web chat on `0.0.0.0:8080`; `verify` / `run` can be passed as
-  command overrides (e.g. `docker run --rm reusecode verify`).
-- [`fly.toml`](fly.toml) — Machines app config exposing the web chat on port `8080`
-  over HTTPS (`force_https`), with auto-stop/auto-start (`min_machines_running = 0`)
-  and a health check on `/`.
-- [`scripts/sprite_bootstrap.sh`](scripts/sprite_bootstrap.sh) — an idempotent,
-  non-interactive bootstrap for a Fly Sprite: ensures Python 3.12 and `uv`, installs
-  the package with the `agent` extra, then runs `reusecode verify`.
-
-No credentials are baked into the image. Provide the GitHub Sprites Connector
-gateway URL as a runtime secret (never hardcode it):
+Set these values as Fly Machine secrets. `GOOGLE_API_KEY` is the Gemini API
+credential, and `SPRITE_TOKEN` lets the controller invoke the Sprite. Set
+The browser page does not prompt for or store any API token. The default model is `google:gemini-3.8-flash`;
+`REUSECODE_MODEL` can select another Pydantic AI model identifier.
 
 ```bash
-fly secrets set REUSECODE_GITHUB_GATEWAY_URL="https://<gateway-host>"
+fly secrets set GOOGLE_API_KEY="<Gemini API key>" SPRITE_TOKEN="<Sprites API token>" --app reusecode
+fly deploy
 ```
+
+Open <https://reusecode.fly.dev/> to use the web coding agent. Its provider key
+stays in the Fly secret store and is forwarded only to the Sprite for the live
+agent invocation; GitHub authentication remains with the Sprite Connector.
+
+See [`HACKSGIVING_SUBMISSION.md`](HACKSGIVING_SUBMISSION.md) for a focused demo
+flow, API example, project description, and submission checklist.
+
+### One-command deploy & run
+
+For local development of the controller CLI, set a Sprites token
+(`SPRITE_TOKEN`, `SPRITES_TOKEN`, `SPRITES_API_TOKEN` or `SPRITE_API_TOKEN` —
+create one at <https://sprites.dev/account>):
+
+```bash
+reusecode sprite run "School management system for a single school, \
+built with Python and SQLite. Needs student registration, RBAC and reporting."
+```
+
+This ensures the named Sprite exists (default `reusecode`, override with
+`REUSECODE_SPRITE_NAME` or `--name`), pushes the source tree into
+`/work/reusecode`, bootstraps `uv` + the package inside the Sprite, and runs the
+full pipeline there. Individual steps are also available:
+
+```bash
+reusecode sprite ensure --public   # create/attach; --public opens the sprite URL
+reusecode sprite push              # upload the source tree only
+reusecode sprite exec -- pwd       # run any command inside the Sprite
+reusecode sprite gateway           # list connectors configured for the org
+```
+
+### How the agent is used
+
+ReuseCode is a **reuse-first agent**, not a from-scratch code generator. In the
+Sprite deployment the split is:
+
+1. **Controller side (Fly Machine or local CLI):** uses the Sprites token only
+   for control-plane operations — ensure/push/exec. The token is never sent into
+   the Sprite.
+2. **Inside the Sprite:** `reusecode run "<idea>"` decomposes the idea into
+   requirements, discovers candidate repositories through the GitHub connector
+   gateway, inspects them with graded evidence, scores suitability, emits one
+   verdict (`USE` / `FORK` / `COMBINE` / `BUILD` / `INSUFFICIENT EVIDENCE`),
+   writes `REUSE_PLAN.md`, then fork-and-adapts the highest-priority gap and
+   runs the project tests.
+3. **Credentials:** GitHub (and optional Pinecone) credentials live in Sprites
+   Connectors. The Sprite calls `https://api.sprites.dev/v1/gateway/<provider>/<connection>/…`;
+   Sprites authenticates the call from the Sprite's identity and enforces the
+   connector access policy. `reusecode sprite gateway` lists those org
+   connectors via `/v1/oauth/connections`; inside a Sprite,
+   `GET /v1/gateway/list` returns the gateway URLs actually granted to it.
+
+For interactive use, `reusecode web` exposes the same pipeline over a chat UI
+(Pydantic AI when available, otherwise the built-in streaming engine).
+
+### GitHub connector — zero config inside a Sprite
+
+When ReuseCode runs inside a Sprite, `SpritesGitHubConnector` auto-discovers the
+GitHub connector by calling `GET https://api.sprites.dev/v1/gateway/list`. The
+gateway identifies the caller from Fly.io's request signature, so no GitHub
+token or gateway URL is required there.
+
+Prerequisite: in the Sprites dashboard, add the **GitHub** connector (OAuth),
+then grant it to your Sprite via an access policy (name prefix `reusecode`, a
+label, or allow-all).
+
+### Semantic memory — Pinecone connector (optional)
+
+With the **Pinecone** connector authorized for the Sprite, ReuseCode gains a
+cross-run semantic memory (`reusecode/vectors/`):
+
+- inspected candidates are embedded (Pinecone Inference `llama-text-embed-v2`)
+  and upserted into the `reusecode-evidence` index, keyed by repo + commit SHA;
+- each run embeds the idea once and (a) **recalls** previously-indexed repos
+  that keyword search missed — they enter the normal inspect/evaluate pipeline —
+  and (b) applies a bounded semantic-similarity bonus (max +5, recorded as
+  `semantic_fit` in the score breakdown) to candidate scores.
+
+Every vector call degrades silently: no connector, gateway error or
+`REUSECODE_VECTORS=0` simply skips the stage. Configure with
+`REUSECODE_PINECONE_GATEWAY_URL`, `REUSECODE_VECTOR_INDEX`,
+`REUSECODE_EMBEDDING_MODEL` and `REUSECODE_VECTOR_RECALL` (default 2 recalled
+repos/run). `REUSECODE_VECTOR_BACKEND=auto` (default) uses the Pinecone
+connector; `off` disables the stage.
+
+Pinecone was chosen as the vector store over self-hosting vectors on
+a Fly Machine: the connector needs no API key, no always-on service, and
+counts toward the "uses Sprites Connectors" requirement.
+
+### Web chat inside a Sprite
+
+Install the project in the Sprite first, then register the web server as a
+Sprite service so it starts again whenever the Sprite wakes:
+
+```bash
+sprite exec -- sprite-env services create reusecode-web \
+  --cmd /work/reusecode/.venv/bin/reusecode \
+  --args 'web --engine builtin --host 0.0.0.0 --port 8080'
+```
+
+The Sprite's URL serves the chat on port 8080 and wakes it on demand. A process
+started with `sprite exec` directly is not a persistent service: it stops when
+the Sprite hibernates. Use `sprite config update --url-auth public` if the URL
+should be reachable without Sprite authentication; the default is private.
+
+### Running locally
+
+Run the web service on your development machine and have it control a Sprite by
+setting `SPRITE_TOKEN` and `GOOGLE_API_KEY`, then start
+`reusecode web --engine builtin --host 127.0.0.1 --port 8090`. API calls and the
+browser interface use the Sprite. For direct local research without a Sprite,
+run `reusecode run "<idea>"` instead.
 
 ---
 

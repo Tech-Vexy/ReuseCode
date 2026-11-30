@@ -18,7 +18,7 @@ import re
 from datetime import UTC, datetime
 
 from ..config import Settings
-from ..connectors.github import ConnectorError, GitHubConnector, parse_repo_metadata
+from ..connectors.github import ConnectorError, ConnectorStatus, GitHubConnector, parse_repo_metadata
 from ..schemas import DiscoveryCandidate, DiscoveryResult, FeatureRequirement, IdeaSpec
 
 __all__ = ["decompose_idea", "generate_queries", "discover", "shortlist"]
@@ -177,12 +177,17 @@ async def discover(
     settings: Settings,
     *,
     queries: list[str] | None = None,
+    status: ConnectorStatus | None = None,
 ) -> DiscoveryResult:
-    """Run the discovery fan-out and return a de-duplicated candidate set."""
+    """Run the discovery fan-out and return a de-duplicated candidate set.
+
+    ``status`` lets a caller that already probed the connector (e.g. the agent's
+    ``verify_connector`` step) skip a second round of route checks.
+    """
     queries = queries or spec.search_queries or generate_queries(spec, count=settings.search_queries)
     queries = queries[: settings.search_queries]
 
-    status = await connector.verify()
+    status = status or await connector.verify()
     result = DiscoveryResult(
         idea_title=spec.title,
         queries=queries,

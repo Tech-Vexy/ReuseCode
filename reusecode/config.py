@@ -153,7 +153,60 @@ class Settings(BaseModel):
     clone_depth: int = Field(default_factory=lambda: _env_int("REUSECODE_CLONE_DEPTH", 1))
 
     # --- Model / agent -----------------------------------------------------
-    model_name: str = Field(default_factory=lambda: os.environ.get("REUSECODE_MODEL", "openai:gpt-4o-mini"))
+    model_name: str = Field(default_factory=lambda: os.environ.get("REUSECODE_MODEL", "google:gemini-3.8-flash"))
+    # Model for the conversational Pydantic AI agent. Empty = ``model_name``.
+    # Accepts any pydantic-ai model string.
+    agent_model: str = Field(default_factory=lambda: os.environ.get("REUSECODE_AGENT_MODEL", "").strip())
+
+    # --- Fly.io Sprites -----------------------------------------------------
+    # Token for the Sprites control-plane API (api.sprites.dev). Accepts
+    # SPRITE_TOKEN, SPRITES_TOKEN, SPRITES_API_TOKEN or SPRITE_API_TOKEN. Only needed on the
+    # *controller* side that provisions Sprites; inside a Sprite the GitHub
+    # connector gateway authenticates by request signature instead.
+    sprite_token: str | None = Field(
+        default_factory=lambda: (
+            os.environ.get("SPRITE_TOKEN")
+            or os.environ.get("SPRITES_TOKEN")
+            or os.environ.get("SPRITES_API_TOKEN")
+            or os.environ.get("SPRITE_API_TOKEN")
+            or None
+        )
+    )
+    sprites_api_base: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_SPRITES_API_BASE", "https://api.sprites.dev")
+    )
+    sprite_name: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_SPRITE_NAME", "reusecode")
+    )
+    # Remote directory inside the Sprite that receives the pushed source tree.
+    sprite_remote_dir: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_SPRITE_REMOTE_DIR", "/work/reusecode")
+    )
+
+    # --- Pinecone vector memory (optional Sprites Connector) -----------------
+    # Base URL of the Sprites Pinecone Connector gateway. When unset, discovery
+    # via /v1/gateway/list is attempted (works only inside a Sprite). When no
+    # connector is available the vector stage is skipped entirely.
+    pinecone_gateway_url: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_PINECONE_GATEWAY_URL", "").strip()
+    )
+    # Pinecone index that stores codebase evidence embeddings across runs.
+    vector_index: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_VECTOR_INDEX", "reusecode-evidence")
+    )
+    # Hosted embedding model used through the Pinecone Inference API.
+    embedding_model: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_EMBEDDING_MODEL", "llama-text-embed-v2")
+    )
+    # Master switch for the vector-memory stage (record + rerank).
+    vectors_enabled: bool = Field(default_factory=lambda: _env_bool("REUSECODE_VECTORS", True))
+    # Max previously-indexed repositories recalled semantically per run.
+    vector_recall_size: int = Field(default_factory=lambda: _env_int("REUSECODE_VECTOR_RECALL", 2))
+    # Vector backend selector: "auto" (default) and "pinecone" use the Pinecone
+    # connector; "off" disables the vector stage entirely.
+    vector_backend: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_VECTOR_BACKEND", "auto").strip().lower()
+    )
 
     # --- Modes -------------------------------------------------------------
     # Offline mode uses bundled fixtures instead of the network. Useful for
@@ -162,8 +215,9 @@ class Settings(BaseModel):
 
     def redacted(self) -> dict:
         """Return a loggable view of the settings with secrets removed."""
-        return self.model_dump(mode="json", exclude={"github_token"}) | {
-            "github_token": "<redacted>" if self.github_token else None
+        return self.model_dump(mode="json", exclude={"github_token", "sprite_token"}) | {
+            "github_token": "<redacted>" if self.github_token else None,
+            "sprite_token": "<redacted>" if self.sprite_token else None,
         }
 
     @classmethod

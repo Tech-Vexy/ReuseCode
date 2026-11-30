@@ -1,20 +1,15 @@
-# fly.toml — Fly.io Machines app for ReuseCode.
+# fly.toml — ReuseCode web service on Fly Machines, controlling a Fly Sprite.
 #
-# Deploy:
-#   fly launch --no-deploy      # or set `app` below and run `fly deploy`
+# The Machine hosts the authenticated coding-agent API. Each request is
+# dispatched to the named Sprite, where GitHub connector access is available.
+#
+# Deploy with:
+#   fly deploy
 # Change `app` to a globally-unique name before deploying.
 #
-# CREDENTIALS — never hardcode these:
-#   The GitHub Sprites Connector gateway URL is a secret and is NOT baked into
-#   the image. Provide it to the machine(s) at runtime:
-#
-#       fly secrets set REUSECODE_GITHUB_GATEWAY_URL="https://<gateway-host>"
-#
-#   Optionally, for local development only:
-#
-#       fly secrets set REUSECODE_GITHUB_TOKEN="ghp_..."
-#
-# The container's default command serves the web chat on 0.0.0.0:8080.
+# Required runtime secrets for the web coding agent:
+#   fly secrets set GOOGLE_API_KEY="<gemini-api-key>" SPRITE_TOKEN="<sprites-api-token>"
+# Optional: REUSECODE_SPRITE_NAME (default: reusecode)
 
 app = "reusecode"
 primary_region = "iad"
@@ -26,6 +21,7 @@ primary_region = "iad"
 [env]
   # Documented runtime workspace inside the machine.
   REUSECODE_ROOT = "/work"
+  REUSECODE_MODEL = "google:gemini-3.8-flash"
 
 [http_service]
   # The container binds 0.0.0.0:8080; Fly proxies public HTTPS to this port.
@@ -37,10 +33,10 @@ primary_region = "iad"
   min_machines_running = 0
   processes = ["app"]
 
-  # Health check on the web chat root.
+  # Health check for the web service.
   [[http_service.checks]]
     interval = "30s"
     timeout = "5s"
     grace_period = "10s"
     method = "GET"
-    path = "/"
+    path = "/healthz"
