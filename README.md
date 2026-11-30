@@ -307,13 +307,19 @@ counts toward the "uses Sprites Connectors" requirement.
 
 ### Web chat inside a Sprite
 
+Install the project in the Sprite first, then register the web server as a
+Sprite service so it starts again whenever the Sprite wakes:
+
 ```bash
-reusecode sprite exec -- bash -c 'cd /work/reusecode && .venv/bin/reusecode web --engine builtin --host 0.0.0.0 --port 8080'
+sprite exec -- sprite-env services create reusecode-web \
+  --cmd /work/reusecode/.venv/bin/reusecode \
+  --args 'web --engine builtin --host 0.0.0.0 --port 8080'
 ```
 
-The Sprite's URL serves the chat (HTTP traffic routes to port 8080; it wakes on
-demand). Use `sprite ensure --public` if the URL should be reachable without
-Sprite auth.
+The Sprite's URL serves the chat on port 8080 and wakes it on demand. A process
+started with `sprite exec` directly is not a persistent service: it stops when
+the Sprite hibernates. Use `sprite config update --url-auth public` if the URL
+should be reachable without Sprite authentication; the default is private.
 
 ### Running locally
 
