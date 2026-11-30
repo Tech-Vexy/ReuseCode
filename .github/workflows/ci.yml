@@ -15,9 +15,10 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+          activate-environment: true
 
       - name: Install the package (dev + agent extras)
-        run: uv pip install --system -e ".[dev,agent]"
+        run: uv pip install -e ".[dev,agent]"
 
       - name: Lint (ruff)
         run: ruff check .
