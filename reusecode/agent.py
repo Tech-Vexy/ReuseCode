@@ -752,6 +752,7 @@ def build_agent(
     *,
     settings: Settings | None = None,
     capabilities: list[Any] | None = None,
+    provider: Any = None,
 ) -> Any:
     """Build the Pydantic AI agent around :class:`ReuseCodeAgent`'s tools.
 
@@ -760,6 +761,9 @@ def build_agent(
     because ``pydantic-ai`` is an optional dependency: the caller handles an
     ``ImportError``-turned-``RuntimeError`` below, so the concrete ``Agent``
     type is intentionally not imported here.
+
+    ``provider`` is an optional pydantic-ai provider instance (e.g.
+    ``GoogleProvider``) that overrides the default provider for the model.
     """
     try:
         from pydantic_ai import Agent, RunContext
@@ -777,8 +781,16 @@ def build_agent(
     globals().setdefault("RunContext", RunContext)
 
     settings = settings or Settings.from_env()
+    model_name = model if model is not None else _default_agent_model(settings)
+    if provider is not None:
+        from pydantic_ai.models.google import GoogleModel
+        # Strip the "google:" prefix if present — GoogleModel takes the bare name.
+        bare_name = model_name.removeprefix("google:")
+        agent_model: Any = GoogleModel(bare_name, provider=provider)
+    else:
+        agent_model = model_name
     agent = Agent(
-        model if model is not None else _default_agent_model(settings),
+        agent_model,
         deps_type=ReuseCodeAgent,
         instructions=AGENT_INSTRUCTIONS,
         capabilities=capabilities,

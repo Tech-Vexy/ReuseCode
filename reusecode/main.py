@@ -197,45 +197,24 @@ async def _run_sprite_agent(
     message: str, message_history: str = "", workspace_ref: dict | None = None
 ) -> dict:
     """Run one Gemini coding-agent turn inside the configured Sprite."""
-    from .connectors.gateway import discover_connector_gateway
     from .sprites import SpritesError
 
     settings = Settings.from_env()
 
-    # Resolve the model gateway.
-    #
-    # Preferred path — Gemini Sprites Connector:
-    #   The Connector stores the Google API key in the Sprites control plane.
-    #   The gateway URL is auto-discovered from /v1/gateway/list when running
-    #   inside a Sprite, or read from REUSECODE_GEMINI_GATEWAY_URL.
-    #   The key never enters the Machine or the Sprite.
-    #
-    # Fallback path — direct GOOGLE_API_KEY:
-    #   Used for local development or when the Connector is not configured.
-    #   The key is forwarded into the Sprite only for the duration of this exec.
-    gemini_gateway_url = settings.gemini_gateway_url or await discover_connector_gateway("gemini")
-
-    if gemini_gateway_url:
-        # Connector path: pass the gateway URL; the Sprite uses it as the
-        # Google AI base URL so all Gemini calls go through the Connector.
-        model_env = {
-            "REUSECODE_GEMINI_GATEWAY_URL": gemini_gateway_url,
-            "REUSECODE_MODEL": settings.agent_model or settings.model_name,
-        }
-    else:
-        # Direct path: forward the key into the Sprite for this exec only.
-        gemini_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-        if not gemini_key:
-            raise SpritesError(
-                "No Gemini model gateway configured. Either add the Gemini "
-                "Sprites Connector in the Sprites dashboard (category: "
-                "AI Inference → Gemini), or set GOOGLE_API_KEY as a Fly "
-                "Machine secret for local development."
-            )
-        model_env = {
-            "GOOGLE_API_KEY": gemini_key,
-            "REUSECODE_MODEL": settings.agent_model or settings.model_name,
-        }
+    # The Sprite discovers its own Gemini connector via /v1/gateway/list once
+    # it is running — no gateway resolution needed on the controller side.
+    # If REUSECODE_GEMINI_GATEWAY_URL or GOOGLE_API_KEY are set in the
+    # controller environment, forward them so local overrides still work.
+    model_env: dict[str, str] = {
+        "REUSECODE_MODEL": settings.agent_model or settings.model_name,
+    }
+    if settings.gemini_gateway_url:
+        model_env["REUSECODE_GEMINI_GATEWAY_URL"] = settings.gemini_gateway_url
+    elif os.environ.get("GOOGLE_API_KEY"):
+        model_env["GOOGLE_API_KEY"] = os.environ["GOOGLE_API_KEY"]
+    elif os.environ.get("GEMINI_API_KEY"):
+        model_env["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
+    # If none of the above are set the Sprite will discover the connector itself.
 
     client = _sprites_client()
     try:
@@ -288,12 +267,14 @@ async def _run_sprite_agent(
 def _cmd_agent_chat(_args: argparse.Namespace) -> int:
     """Run a Gemini coding-agent session inside a Sprite.
 
-    Two model paths (resolved by the controller before exec):
-    - Gemini Connector: REUSECODE_GEMINI_GATEWAY_URL is set. The gateway is
-      used as the Google AI base URL; no API key needed inside the Sprite.
-    - Direct: GOOGLE_API_KEY forwarded from the Machine secret.
+    Model gateway resolution order:
+    1. REUSECODE_GEMINI_GATEWAY_URL — explicit override (forwarded by controller).
+    2. Auto-discovery via /v1/gateway/list — works inside a Sprite with the
+       Gemini connector granted; no env var or token required.
+    3. GOOGLE_API_KEY / GEMINI_API_KEY — direct key fallback.
     """
     from .agent import ReuseCodeAgent, build_agent
+    from .connectors.gateway import discover_connector_gateway
     from .sprites import SpritesError
 
     request = json.loads(os.environ.get("REUSECODE_CHAT_REQUEST", "{}"))
@@ -305,19 +286,51 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
     google_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
 
     if not gemini_gateway_url and not google_key:
+        # Running inside a Sprite — try to discover the Gemini connector.
+        # Try common provider name variants used by the Sprites API.
+        async def _discover_gemini() -> str:
+            import httpx
+            from .connectors.gateway import GATEWAY_LIST_URL, _extract_connector_gateway
+            async with httpx.AsyncClient(timeout=15.0) as http:
+                try:
+                    resp = await http.get(GATEWAY_LIST_URL, headers={"Accept": "application/json"})
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        print(f"[reusecode] gateway/list payload: {payload}", file=sys.stderr)
+                        for name in ("gemini", "google", "google-gemini", "ai-gemini"):
+                            url = _extract_connector_gateway(payload, name)
+                            if url:
+                                print(f"[reusecode] found Gemini gateway via provider={name!r}: {url}", file=sys.stderr)
+                                return url
+                    else:
+                        print(f"[reusecode] gateway/list returned {resp.status_code}: {resp.text[:300]}", file=sys.stderr)
+                except Exception as exc:
+                    print(f"[reusecode] gateway/list error: {exc}", file=sys.stderr)
+            return ""
+        gemini_gateway_url = asyncio.run(_discover_gemini())
+
+    if not gemini_gateway_url and not google_key:
         raise SpritesError(
-            "No Gemini model gateway configured. Set REUSECODE_GEMINI_GATEWAY_URL "
-            "(Gemini Sprites Connector) or GOOGLE_API_KEY."
+            "No Gemini model gateway configured. Add the Gemini Sprites Connector "
+            "in the Sprites dashboard (AI Inference → Gemini) and grant it to this "
+            "Sprite, or set GOOGLE_API_KEY."
         )
 
     if gemini_gateway_url:
-        # Point the google-genai SDK at the Sprites Connector gateway instead
-        # of generativelanguage.googleapis.com.  The gateway injects the real
-        # Google API key; the Sprite itself holds no credential.
-        os.environ["GOOGLE_API_BASE"] = gemini_gateway_url
-        # google-genai also reads GOOGLE_GENAI_USE_VERTEXAI; set a dummy key
-        # so the SDK initialises without raising "API key required".
-        os.environ.setdefault("GOOGLE_API_KEY", "sprites-connector")
+        # Build a GoogleProvider that points at the Sprites Connector gateway
+        # instead of generativelanguage.googleapis.com.  The gateway injects
+        # the real Google API key; the Sprite itself holds no credential.
+        # We use a dummy api_key so the SDK doesn't raise "API key required".
+        import google.genai as genai
+        from google.genai.types import HttpOptions
+        from pydantic_ai.providers.google import GoogleProvider
+        _genai_client = genai.Client(
+            api_key="sprites-connector",
+            http_options=HttpOptions(base_url=gemini_gateway_url + "/v1beta"),
+        )
+        _provider = GoogleProvider(client=_genai_client)
+    else:
+        _provider = None  # use default (GOOGLE_API_KEY from env)
 
     async def _run() -> dict:
         from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -335,7 +348,7 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                     workspace_kwarg["workspace"] = WorkspaceRef(**workspace_ref_data)
                 except Exception:
                     pass
-            agent = build_agent()
+            agent = build_agent(provider=_provider)
             result = await agent.run(message, deps=deps, message_history=history, **workspace_kwarg)
             tool_calls: list[str] = []
             for model_message in result.new_messages():
@@ -740,7 +753,7 @@ _CHAT_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
 <title>ReuseCode</title>
 <style>
 :root{
@@ -756,7 +769,7 @@ _CHAT_PAGE = r"""<!doctype html>
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%}
-body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);display:flex;flex-direction:column;height:100vh;overflow:hidden}
+body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden}
 
 /* ── top bar ── */
 .topbar{height:48px;min-height:48px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:0;padding:0 16px;background:var(--surface)}
@@ -771,7 +784,7 @@ body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);display:fl
 .btn-ghost:hover{border-color:#4a5368;color:var(--text)}
 
 /* ── workspace split ── */
-.workspace{flex:1;display:grid;grid-template-columns:300px 1fr;overflow:hidden;min-height:0}
+.workspace{flex:1;display:grid;grid-template-columns:300px 1fr;overflow:hidden;min-height:0;min-width:0}
 
 /* ── pipeline panel (left) ── */
 .pipeline-panel{border-right:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden;background:var(--surface)}
@@ -811,7 +824,7 @@ body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);display:fl
 
 /* ── main conversation ── */
 .conv-panel{display:flex;flex-direction:column;overflow:hidden;min-height:0}
-.messages{flex:1;overflow-y:auto;padding:24px 28px;display:flex;flex-direction:column;gap:20px}
+.messages{flex:1;min-height:0;overflow-y:auto;padding:24px 28px;display:flex;flex-direction:column;gap:20px}
 .msg-user{align-self:flex-end;max-width:min(70%,620px);background:#1a1f2e;border:1px solid #272e40;border-radius:14px 14px 3px 14px;padding:11px 15px;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
 .msg-agent{display:flex;gap:12px;align-items:flex-start;max-width:min(100%,780px)}
 .agent-avatar{width:28px;height:28px;border-radius:8px;background:var(--accent);color:#0d1a08;display:grid;place-items:center;font-size:11px;font-weight:800;flex-shrink:0;margin-top:2px}
@@ -868,7 +881,7 @@ body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);display:fl
 .copy-btn:hover{color:var(--text)}
 
 /* composer */
-.composer-wrap{padding:12px 20px 16px;border-top:1px solid var(--border);background:var(--surface)}
+.composer-wrap{padding:16px 32px calc(20px + env(safe-area-inset-bottom, 0px));padding-left:max(32px, env(safe-area-inset-left, 0px) + 16px);padding-right:max(32px, env(safe-area-inset-right, 0px) + 16px);border-top:1px solid var(--border);background:var(--surface);flex-shrink:0}
 .composer{background:var(--panel);border:1px solid var(--border2);border-radius:12px;overflow:hidden}
 .composer:focus-within{border-color:#3d5236}
 .composer textarea{display:block;width:100%;border:none;outline:none;background:transparent;color:var(--text);font:14px var(--sans);line-height:1.6;padding:12px 14px;resize:none;min-height:52px;max-height:200px}
@@ -897,8 +910,13 @@ body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);display:fl
   .workspace{grid-template-columns:1fr}
   .pipeline-panel{display:none}
   .suggestions{grid-template-columns:1fr}
-  .messages{padding:16px}
-  .composer-wrap{padding:10px 14px 12px}
+  .messages{padding:16px 20px}
+  .composer-wrap{
+    padding-top:12px;
+    padding-bottom:calc(16px + env(safe-area-inset-bottom, 0px));
+    padding-left:max(20px, env(safe-area-inset-left, 0px) + 16px);
+    padding-right:max(20px, env(safe-area-inset-right, 0px) + 16px);
+  }
 }
 </style>
 </head>
@@ -1390,6 +1408,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cli(argv: list[str] | None = None) -> int:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     _configure_env(args)
