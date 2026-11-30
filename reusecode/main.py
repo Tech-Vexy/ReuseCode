@@ -689,113 +689,578 @@ def _parse_env(pairs: list[str] | None) -> dict[str, str]:
 _CHAT_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta name="theme-color" content="#111318" />
-<title>ReuseCode — reuse-first coding agent</title>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ReuseCode</title>
 <style>
-  :root{color-scheme:dark;--bg:#111318;--panel:#191c23;--line:#292d37;--muted:#9ca3b4;--text:#eef0f6;--accent:#b7f36b;--accent-ink:#17200d;--blue:#9bbcff}
-  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-  .layout{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:22px 16px;background:#15171d;display:flex;flex-direction:column;gap:22px}
-  .brand{display:flex;align-items:center;gap:11px;padding:3px 7px;font-weight:700;letter-spacing:-.03em;font-size:17px}.mark{width:28px;height:28px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:900}
-  .new{background:#22262f;border:1px solid #353a46;color:var(--text);border-radius:10px;padding:11px 12px;text-align:left;font:inherit;cursor:pointer}.new:hover,.suggestion:hover{border-color:#596174;background:#20232b}
-  .side-label{padding:0 8px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.12em}.side-note{margin-top:auto;color:var(--muted);font-size:12px;padding:0 8px}
-  main{min-width:0;display:flex;flex-direction:column;min-height:100vh}.top{height:66px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 clamp(18px,4vw,54px)}.top-title{font-weight:600}.status{font-size:12px;color:#c8e7a1;display:flex;gap:8px;align-items:center}.dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px #b7f36680}
-  .conversation{width:min(860px,100%);margin:0 auto;flex:1;padding:32px 28px 24px;display:flex;flex-direction:column}.welcome{margin:auto 0;text-align:center;padding:40px 0 28px}.eyebrow{color:var(--accent);font-size:12px;font-weight:650;letter-spacing:.13em;text-transform:uppercase}.welcome h1{font-size:clamp(30px,5vw,46px);line-height:1.1;letter-spacing:-.055em;margin:14px 0 12px}.welcome p{color:var(--muted);max-width:560px;margin:0 auto 27px}.suggestions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;max-width:680px;margin:0 auto}.suggestion{border:1px solid var(--line);background:#171a20;color:#dfe3ec;border-radius:12px;text-align:left;padding:13px 15px;font:13px/1.45 inherit;cursor:pointer}
-  #messages{display:flex;flex-direction:column;gap:22px;padding:8px 0 24px}.message{max-width:100%;display:flex;gap:12px;align-items:flex-start}.message.user{align-self:flex-end;max-width:min(78%,680px);background:#252a34;border:1px solid #333946;border-radius:17px 17px 4px 17px;padding:12px 15px}.avatar{flex:0 0 28px;height:28px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-size:12px;font-weight:800}.bubble{min-width:0;flex:1;padding:3px 0;white-space:pre-wrap;overflow-wrap:anywhere}.agent-name{font-size:12px;color:var(--muted);margin:0 0 5px}.activity{font-size:12px;color:var(--muted);margin-top:9px;display:flex;flex-wrap:wrap;gap:6px}.chip{border:1px solid var(--line);border-radius:99px;padding:2px 8px;color:#c0c6d3}.error{color:#ffaaa5}
-  .composer-wrap{position:sticky;bottom:0;background:linear-gradient(transparent,var(--bg) 18%);padding:20px 0 10px}.composer{background:#1b1e25;border:1px solid #383d49;border-radius:16px;padding:10px 12px 9px;box-shadow:0 10px 35px #0003}.composer:focus-within{border-color:#69784f}.composer textarea{display:block;width:100%;resize:vertical;min-height:56px;max-height:220px;border:0;outline:0;background:transparent;color:var(--text);font:inherit;padding:7px 7px}.composer textarea::placeholder{color:#777f8f}.compose-foot{display:flex;align-items:center;justify-content:space-between;padding:2px 3px 0 7px;color:var(--muted);font-size:11px}.send{border:0;border-radius:9px;background:var(--accent);color:var(--accent-ink);font:700 13px inherit;padding:8px 14px;cursor:pointer}.send:disabled{opacity:.55;cursor:wait}.footer-note{text-align:center;color:#767e8c;font-size:11px;padding:4px 0 6px}
-  .compose-actions{display:flex;gap:8px}.message.user{white-space:pre-wrap}.plan{border:1px solid #3a404d;background:#232833;color:#dfe3ec;border-radius:9px;font:600 13px inherit;padding:8px 12px;cursor:pointer}.plan:hover{border-color:#596174}
-  .md p{margin:0 0 9px}.md h2,.md h3,.md h4{margin:12px 0 6px;letter-spacing:-.02em}.md ul{margin:0 0 9px;padding-left:20px}.md li{margin:2px 0}.md code{background:#12141a;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
-  .codewrap{position:relative;margin:8px 0}.codewrap pre{margin:0;background:#0e1015;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto}.codewrap code{background:none;border:0;padding:0;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}.copy{position:absolute;top:8px;right:8px;border:1px solid #3a404d;background:#1c2029;color:#c4cad6;border-radius:7px;font:11px inherit;padding:3px 8px;cursor:pointer}.copy:hover{border-color:#596174}
-  .report{border:1px solid var(--line);background:#14161c;border-radius:13px;padding:14px 15px;margin-top:6px}.report-head{display:flex;align-items:center;gap:9px;margin-bottom:9px}.report-title{font-weight:650}
-  .verdict{font:700 11px inherit;letter-spacing:.06em;text-transform:uppercase;padding:3px 9px;border-radius:99px;border:1px solid #3a404d;color:#dfe3ec}.v-use{background:#1d2c16;border-color:#3f6b26;color:#b7f36b}.v-fork{background:#2a2411;border-color:#6b5a1f;color:#f0d27a}.v-combine{background:#16222c;border-color:#28506b;color:#8fc6f0}.v-build{background:#1b2030;border-color:#3b477a;color:#9bbcff}.v-insufficientevidence{background:#241a1a;border-color:#6b2f2f;color:#ffaaa5}
-  .report-summary{margin:4px 0 10px;color:#d7dbe4}.report-sub{margin:11px 0 5px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.1em}.report-list{margin:0;padding-left:19px}.report-list li{margin:3px 0}.kv{margin:3px 0;color:#d7dbe4}.kv b{color:var(--muted);font-weight:600;margin-right:6px}
-  .cand{border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin:7px 0;background:#171a21}.cand-top{display:flex;justify-content:space-between;gap:10px;font-weight:600}.cand-meta{color:var(--muted);font-size:12px;margin:3px 0 6px}.score{color:var(--accent);font-variant-numeric:tabular-nums}
-  .fit{display:flex;gap:8px;align-items:baseline;font-size:12px;margin:2px 0;flex-wrap:wrap}.fit-covered{color:#b7f36b}.fit-partial{color:#f0d27a}.fit-missing{color:#ffaaa5}.fit-ev{color:var(--muted);margin-left:auto}
-  @media(max-width:720px){.layout{grid-template-columns:1fr}aside{display:none}.conversation{padding:22px 16px 16px}.top{padding:0 18px}.suggestions{grid-template-columns:1fr}.message.user{max-width:90%}.welcome{padding-top:22px}}
+:root{
+  --bg:#0d0f14;--surface:#13161d;--panel:#181b23;--border:#252934;--border2:#2e3340;
+  --text:#e8ecf4;--muted:#6b7488;--dim:#404758;
+  --green:#7bc96f;--green-bg:#0f1f10;--green-border:#1e3d1e;
+  --yellow:#d4a843;--yellow-bg:#1f1a0e;--yellow-border:#3d3010;
+  --blue:#6b9ff0;--blue-bg:#0e1525;--blue-border:#1a2e50;
+  --red:#e06c75;--red-bg:#1e0f10;--red-border:#3d1a1c;
+  --accent:#7bc96f;--accent2:#5aa34f;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);display:flex;flex-direction:column;height:100vh;overflow:hidden}
+
+/* ── top bar ── */
+.topbar{height:48px;min-height:48px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:0;padding:0 16px;background:var(--surface)}
+.logo{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px;letter-spacing:-.02em;padding-right:20px;border-right:1px solid var(--border)}
+.logo-icon{width:26px;height:26px;border-radius:7px;background:var(--accent);color:#0d1a08;display:grid;place-items:center;font-size:12px;font-weight:900;flex-shrink:0}
+.topbar-mid{flex:1;display:flex;align-items:center;gap:10px;padding:0 20px}
+.sprite-badge{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);border:1px solid var(--border2);border-radius:6px;padding:3px 9px}
+.sprite-dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
+.sprite-dot.idle{background:var(--dim);box-shadow:none}
+.topbar-actions{display:flex;gap:8px}
+.btn-ghost{background:none;border:1px solid var(--border2);color:var(--muted);border-radius:7px;padding:5px 12px;font:inherit;font-size:12px;cursor:pointer}
+.btn-ghost:hover{border-color:#4a5368;color:var(--text)}
+
+/* ── workspace split ── */
+.workspace{flex:1;display:grid;grid-template-columns:300px 1fr;overflow:hidden;min-height:0}
+
+/* ── pipeline panel (left) ── */
+.pipeline-panel{border-right:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden;background:var(--surface)}
+.panel-head{padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between}
+.panel-title{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.panel-clear{background:none;border:none;color:var(--dim);font:11px var(--sans);cursor:pointer;padding:2px 6px;border-radius:4px}
+.panel-clear:hover{color:var(--muted)}
+.pipeline-stages{flex:1;overflow-y:auto;padding:10px 0}
+.stage{display:flex;gap:10px;align-items:flex-start;padding:7px 14px;position:relative}
+.stage::before{content:'';position:absolute;left:22px;top:28px;bottom:-7px;width:1px;background:var(--border)}
+.stage:last-child::before{display:none}
+.stage-icon{width:18px;height:18px;border-radius:50%;border:1.5px solid var(--border2);display:grid;place-items:center;flex-shrink:0;margin-top:1px;font-size:9px;background:var(--panel)}
+.stage-icon.done{border-color:var(--green);background:var(--green-bg);color:var(--green)}
+.stage-icon.running{border-color:var(--yellow);background:var(--yellow-bg);animation:pulse 1.2s ease-in-out infinite}
+.stage-icon.error{border-color:var(--red);background:var(--red-bg);color:var(--red)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.stage-body{min-width:0;flex:1}
+.stage-name{font-size:12px;font-weight:600;color:var(--text);line-height:1.4}
+.stage-detail{font-size:11px;color:var(--muted);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:230px}
+.stage-time{font-size:10px;color:var(--dim);margin-left:auto;flex-shrink:0;font-variant-numeric:tabular-nums}
+
+.tool-calls{padding:4px 14px 4px 42px;display:flex;flex-wrap:wrap;gap:4px}
+.tool-pill{font:10px var(--mono);border:1px solid var(--border2);border-radius:4px;padding:1px 7px;color:#8a94a8;background:var(--panel)}
+
+.verdict-banner{margin:10px 14px;border-radius:9px;padding:10px 12px;border:1px solid}
+.verdict-banner.v-use{background:var(--green-bg);border-color:var(--green-border);color:var(--green)}
+.verdict-banner.v-fork{background:var(--yellow-bg);border-color:var(--yellow-border);color:var(--yellow)}
+.verdict-banner.v-combine{background:var(--blue-bg);border-color:var(--blue-border);color:var(--blue)}
+.verdict-banner.v-build{background:#0e1525;border-color:#1a2a4a;color:var(--blue)}
+.verdict-banner.v-insufficientevidence{background:var(--red-bg);border-color:var(--red-border);color:var(--red)}
+.verdict-label{font:700 10px var(--sans);letter-spacing:.1em;text-transform:uppercase;margin-bottom:3px}
+.verdict-repo{font:12px var(--mono);opacity:.85;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.verdict-summary{font-size:11px;color:var(--muted);margin-top:5px;line-height:1.5}
+
+.empty-pipeline{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--dim);font-size:12px;padding:20px;text-align:center}
+.empty-pipeline svg{opacity:.3}
+
+/* ── main conversation ── */
+.conv-panel{display:flex;flex-direction:column;overflow:hidden;min-height:0}
+.messages{flex:1;overflow-y:auto;padding:24px 28px;display:flex;flex-direction:column;gap:20px}
+.msg-user{align-self:flex-end;max-width:min(70%,620px);background:#1a1f2e;border:1px solid #272e40;border-radius:14px 14px 3px 14px;padding:11px 15px;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+.msg-agent{display:flex;gap:12px;align-items:flex-start;max-width:min(100%,780px)}
+.agent-avatar{width:28px;height:28px;border-radius:8px;background:var(--accent);color:#0d1a08;display:grid;place-items:center;font-size:11px;font-weight:800;flex-shrink:0;margin-top:2px}
+.agent-body{flex:1;min-width:0}
+.agent-name{font-size:11px;color:var(--muted);margin-bottom:5px;font-weight:600;letter-spacing:.03em}
+.agent-content{font-size:14px;line-height:1.65;color:var(--text)}
+.agent-content.error{color:var(--red)}
+.agent-content.pending{color:var(--muted);font-style:italic}
+
+/* streaming live log */
+.live-log{margin-top:10px;background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.live-log-head{padding:6px 11px;font:11px var(--mono);color:var(--muted);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:6px}
+.live-log-entries{padding:8px 11px;display:flex;flex-direction:column;gap:3px;max-height:160px;overflow-y:auto}
+.log-entry{font:11px var(--mono);color:#8a94a8;display:flex;gap:8px}
+.log-stage{color:var(--accent);flex-shrink:0;min-width:80px}
+.log-msg{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* report card */
+.report-card{margin-top:12px;border:1px solid var(--border2);border-radius:11px;overflow:hidden;background:var(--surface)}
+.rc-head{padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px}
+.rc-verdict{font:700 10px var(--sans);letter-spacing:.1em;text-transform:uppercase;padding:3px 10px;border-radius:99px;border:1px solid;flex-shrink:0}
+.rc-title{font-weight:600;font-size:14px}
+.rc-body{padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.rc-foundation{font:12px var(--mono);color:var(--blue);background:var(--blue-bg);border:1px solid var(--blue-border);border-radius:6px;padding:5px 9px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rc-summary{font-size:13px;color:#c8cedc;line-height:1.6}
+.rc-section-label{font:600 10px var(--sans);text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin-bottom:5px}
+.rc-list{list-style:none;display:flex;flex-direction:column;gap:3px}
+.rc-list li::before{content:'→ ';color:var(--dim)}
+.rc-list li{font-size:12px;color:#b0b8cc}
+.cands-wrap{display:flex;flex-direction:column;gap:7px}
+.cand-card{border:1px solid var(--border);border-radius:8px;padding:9px 11px;background:var(--panel)}
+.cand-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.cand-name{font:600 12px var(--mono);color:var(--text)}
+.cand-score{font:600 12px var(--mono);color:var(--accent);flex-shrink:0}
+.cand-meta{font-size:11px;color:var(--muted);margin-bottom:6px}
+.feat-row{display:grid;grid-template-columns:1fr auto auto;gap:6px;align-items:baseline;font-size:11px;padding:2px 0;border-top:1px solid #1c2030}
+.feat-name{color:#9da5b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.feat-status{font-weight:600}
+.feat-status.covered{color:var(--green)}
+.feat-status.partial{color:var(--yellow)}
+.feat-status.missing{color:var(--red)}
+.feat-ev{font:10px var(--mono);color:var(--dim);text-align:right;white-space:nowrap}
+
+/* markdown */
+.md h2,.md h3,.md h4{margin:12px 0 5px;font-weight:600;letter-spacing:-.01em}
+.md p{margin-bottom:9px}
+.md ul{margin:0 0 9px;padding-left:18px}
+.md li{margin:2px 0}
+.md code{font:12px var(--mono);background:#0d1017;border:1px solid var(--border2);border-radius:4px;padding:1px 5px}
+.codewrap{position:relative;margin:8px 0}
+.codewrap pre{margin:0;background:#08090e;border:1px solid var(--border);border-radius:9px;padding:12px;overflow-x:auto}
+.codewrap code{background:none;border:none;padding:0;font:12px/1.55 var(--mono)}
+.copy-btn{position:absolute;top:8px;right:8px;background:#1c2029;border:1px solid var(--border2);color:#8a94a8;border-radius:5px;font:11px var(--sans);padding:2px 8px;cursor:pointer}
+.copy-btn:hover{color:var(--text)}
+
+/* composer */
+.composer-wrap{padding:12px 20px 16px;border-top:1px solid var(--border);background:var(--surface)}
+.composer{background:var(--panel);border:1px solid var(--border2);border-radius:12px;overflow:hidden}
+.composer:focus-within{border-color:#3d5236}
+.composer textarea{display:block;width:100%;border:none;outline:none;background:transparent;color:var(--text);font:14px var(--sans);line-height:1.6;padding:12px 14px;resize:none;min-height:52px;max-height:200px}
+.composer textarea::placeholder{color:var(--dim)}
+.compose-bar{display:flex;align-items:center;justify-content:space-between;padding:6px 10px 8px;border-top:1px solid var(--border)}
+.compose-hint{font-size:11px;color:var(--dim)}
+.compose-actions{display:flex;gap:7px}
+.btn-research{background:none;border:1px solid var(--border2);color:#8a94a8;border-radius:7px;padding:6px 13px;font:600 12px var(--sans);cursor:pointer}
+.btn-research:hover{border-color:#4a5368;color:var(--text)}
+.btn-research:disabled{opacity:.4;cursor:not-allowed}
+.btn-send{background:var(--accent);border:none;color:#0d1a08;border-radius:7px;padding:6px 15px;font:700 12px var(--sans);cursor:pointer;display:flex;align-items:center;gap:5px}
+.btn-send:hover{background:var(--accent2)}
+.btn-send:disabled{opacity:.45;cursor:not-allowed}
+
+/* welcome */
+.welcome{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 28px;text-align:center;gap:14px}
+.welcome-icon{width:52px;height:52px;border-radius:16px;background:var(--green-bg);border:1px solid var(--green-border);display:grid;place-items:center;font-size:22px}
+.welcome h1{font-size:clamp(22px,3.5vw,32px);font-weight:700;letter-spacing:-.04em;line-height:1.15;margin-bottom:4px}
+.welcome p{font-size:14px;color:var(--muted);max-width:480px;line-height:1.65}
+.suggestions{display:grid;grid-template-columns:repeat(2,1fr);gap:9px;max-width:600px;width:100%;margin-top:8px}
+.sug{background:var(--surface);border:1px solid var(--border2);border-radius:10px;padding:11px 14px;text-align:left;font:13px var(--sans);line-height:1.5;color:#b8c0d0;cursor:pointer}
+.sug:hover{border-color:#3d4759;color:var(--text)}
+.pipeline-hint{font-size:11px;color:var(--dim);display:flex;align-items:center;gap:6px}
+
+@media(max-width:800px){
+  .workspace{grid-template-columns:1fr}
+  .pipeline-panel{display:none}
+  .suggestions{grid-template-columns:1fr}
+  .messages{padding:16px}
+  .composer-wrap{padding:10px 14px 12px}
+}
 </style>
 </head>
 <body>
-<div class="layout">
-  <aside><div class="brand"><span class="mark">R</span> ReuseCode</div><button class="new" id="newChat">＋&nbsp; New chat</button><div class="side-label">Your workspace</div><div class="side-note">Research first. Build on proven code.<br><br>Gemini runs inside your Fly Sprite. GitHub access stays with the Sprite Connector.</div></aside>
-  <main><header class="top"><div class="top-title">Coding workspace</div><div class="status"><span class="dot"></span> Sprite ready&nbsp; · &nbsp;Gemini</div></header>
-    <section class="conversation"><div id="welcome" class="welcome"><div class="eyebrow">Reuse before you build</div><h1>What are we making?</h1><p>Describe the project or coding task. ReuseCode researches GitHub implementations first, explains its evidence, then works in the Sprite when you ask it to build.</p><div class="suggestions"><button class="suggestion">Find a solid Python + SQLite school management foundation, then add student enrollment and academic reports.</button><button class="suggestion">Compare open-source issue trackers for a small team. Inspect their tests, licenses, and extension points.</button></div></div>
-      <div id="messages" aria-live="polite" aria-label="Conversation"></div>
-      <div class="composer-wrap"><div id="form" class="composer" role="form"><textarea id="message" rows="2" placeholder="Ask ReuseCode to research a project or work on code…"></textarea><div class="compose-foot"><span>Enter to send · Shift + Enter for a new line</span><span class="compose-actions"><button class="plan" id="plan" type="button">Research plan</button><button class="send" id="send" type="button">Send&nbsp; ↗</button></span></div></div><div class="footer-note">Research and code execution run in an isolated Fly.io Sprite.</div></div>
-    </section>
-  </main>
+
+<div class="topbar">
+  <div class="logo">
+    <span class="logo-icon">R</span>
+    ReuseCode
+  </div>
+  <div class="topbar-mid">
+    <div class="sprite-badge">
+      <span class="sprite-dot idle" id="spriteDot"></span>
+      <span id="spriteLabel">Sprite · idle</span>
+    </div>
+  </div>
+  <div class="topbar-actions">
+    <button class="btn-ghost" id="newBtn" type="button">New session</button>
+  </div>
 </div>
+
+<div class="workspace">
+
+  <!-- pipeline trace panel -->
+  <div class="pipeline-panel">
+    <div class="panel-head">
+      <span class="panel-title">Pipeline trace</span>
+      <button class="panel-clear" id="clearTrace" type="button">Clear</button>
+    </div>
+    <div id="pipelineBody" class="pipeline-stages">
+      <div class="empty-pipeline" id="emptyPipeline">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><path d="M12 8v4l3 3"/></svg>
+        Stage events will appear here as the agent runs.
+      </div>
+    </div>
+  </div>
+
+  <!-- main conversation -->
+  <div class="conv-panel">
+    <div class="messages" id="messages">
+      <div class="welcome" id="welcome">
+        <div class="welcome-icon">🔍</div>
+        <div>
+          <h1>Discover before you generate</h1>
+          <p>ReuseCode searches GitHub for existing implementations, inspects source and tests for evidence, then recommends USE / FORK / BUILD before writing a line of code.</p>
+        </div>
+        <div class="suggestions">
+          <button class="sug" type="button">Python + SQLite school management system — student registration, RBAC, academic reports.</button>
+          <button class="sug" type="button">Compare open-source issue trackers. Inspect tests, licenses, and plugin APIs for a small team.</button>
+          <button class="sug" type="button">Find a FastAPI + PostgreSQL REST template with auth, migrations and OpenAPI docs.</button>
+          <button class="sug" type="button">Research CLI tools for syncing dotfiles. I want git-based, cross-platform, with profiles.</button>
+        </div>
+        <div class="pipeline-hint">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+          Pipeline stages stream into the left panel in real time
+        </div>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="msgInput" rows="2" placeholder="Describe the project or task — ReuseCode researches first, then implements…"></textarea>
+        <div class="compose-bar">
+          <span class="compose-hint">Enter to send · Shift+Enter for newline</span>
+          <div class="compose-actions">
+            <button class="btn-research" id="planBtn" type="button">Research plan</button>
+            <button class="btn-send" id="sendBtn" type="button">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>
+              Send
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
 <script>
-  const messagesEl=document.getElementById('messages'), welcome=document.getElementById('welcome'), input=document.getElementById('message'), send=document.getElementById('send');
-  function readSession(key,fallback){try{return sessionStorage.getItem(key)||fallback}catch{return fallback}}
-  function writeSession(key,value){try{sessionStorage.setItem(key,value)}catch{}}
-  let transcript;try{transcript=JSON.parse(readSession('reusecode-transcript','[]'));if(!Array.isArray(transcript))transcript=[]}catch{transcript=[]}
-  let messageHistory=readSession('reusecode-history','');
-  function esc(s){return String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
-  function mdInline(t){return esc(t).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')}
-  function md(src){const lines=String(src||'').replace(/\r\n/g,'\n').split('\n');let out='',inCode=false,buf=[],inList=false;
-    const closeList=()=>{if(inList){out+='</ul>';inList=false}};
-    for(const line of lines){const fence=/^\s*```/.test(line);
-      if(fence){if(inCode){out+='<div class="codewrap"><button class="copy" type="button">Copy</button><pre><code>'+esc(buf.join('\n'))+'</code></pre></div>';buf=[];inCode=false}else{closeList();inCode=true}continue}
-      if(inCode){buf.push(line);continue}
-      if(/^\s*[-*]\s+/.test(line)){if(!inList){out+='<ul>';inList=true}out+='<li>'+mdInline(line.replace(/^\s*[-*]\s+/,''))+'</li>';continue}
-      closeList();
-      const h=line.match(/^(#{1,3})\s+(.*)$/);
-      if(h){const lvl=h[1].length+1;out+='<h'+lvl+'>'+mdInline(h[2])+'</h'+lvl+'>';continue}
-      if(line.trim()==='')continue;
-      out+='<p>'+mdInline(line)+'</p>'}
-    if(inCode)out+='<div class="codewrap"><pre><code>'+esc(buf.join('\n'))+'</code></pre></div>';
-    closeList();return out}
-  function subBlock(title,items){const d=document.createElement('div');const t=document.createElement('div');t.className='report-sub';t.textContent=title;d.append(t);const ul=document.createElement('ul');ul.className='report-list';items.forEach(i=>{const li=document.createElement('li');li.textContent=i;ul.append(li)});d.append(ul);return d}
-  function reportCard(r){r=r||{};const wrap=document.createElement('div');wrap.className='report';
-    const head=document.createElement('div');head.className='report-head';
-    const verdict=(r.plan&&r.plan.recommended_verdict)||'InsufficientEvidence';
-    const badge=document.createElement('span');badge.className='verdict v-'+String(verdict).toLowerCase().replace(/[^a-z]/g,'');badge.textContent=verdict;head.append(badge);
-    const title=document.createElement('span');title.className='report-title';title.textContent=(r.spec&&r.spec.title)||'Reuse report';head.append(title);wrap.append(head);
-    const p=r.plan;
-    if(p){if(p.recommended_repository){const kv=document.createElement('div');kv.className='kv';kv.innerHTML='<b>Foundation</b> '+esc(p.recommended_repository)+(p.recommended_commit?' @ '+esc(String(p.recommended_commit).slice(0,10)):'');wrap.append(kv)}
-      if(p.summary){const s=document.createElement('p');s.className='report-summary';s.textContent=p.summary;wrap.append(s)}
-      if(p.next_steps&&p.next_steps.length)wrap.append(subBlock('Next steps',p.next_steps));
-      if(p.risks&&p.risks.length)wrap.append(subBlock('Risks',p.risks))}
-    const evals=(r.evaluations||[]).slice().sort((a,b)=>(b.score||0)-(a.score||0));
-    if(evals.length){const t=document.createElement('div');t.className='report-sub';t.textContent='Candidate evidence';wrap.append(t);
-      evals.forEach(ev=>{const c=document.createElement('div');c.className='cand';const top=document.createElement('div');top.className='cand-top';const n=document.createElement('span');n.textContent=ev.full_name||'unknown';const sc=document.createElement('span');sc.className='score';sc.textContent=(ev.score==null?'':ev.score);top.append(n,sc);c.append(top);
-        const meta=document.createElement('div');meta.className='cand-meta';meta.textContent=[ev.verdict,ev.license_spdx||'license unknown',ev.commit_sha?String(ev.commit_sha).slice(0,10):''].filter(Boolean).join(' · ');c.append(meta);
-        (ev.feature_breakdown||[]).forEach(f=>{const row=document.createElement('div');row.className='fit';const fn=document.createElement('span');fn.textContent=f.feature_name;const st=document.createElement('span');st.className='fit-'+String(f.status||'').toLowerCase();st.textContent=f.status;const evd=document.createElement('span');evd.className='fit-ev';evd.textContent=f.evidence_type+(f.evidence_location?(' @ '+f.evidence_location):'');row.append(fn,st,evd);c.append(row)});
-        wrap.append(c)})}
-    return wrap}
-  function render(role,text,tools=[]){welcome.hidden=true;const row=document.createElement('div');row.className='message '+(role==='user'?'user':'assistant');if(role==='assistant'){const avatar=document.createElement('div');avatar.className='avatar';avatar.textContent='R';row.appendChild(avatar);const body=document.createElement('div');body.className='bubble';const name=document.createElement('div');name.className='agent-name';name.textContent='ReuseCode';body.append(name);const content=document.createElement('div');content.className='md';content.innerHTML=md(text);body.append(content);if(tools.length){const activity=document.createElement('div');activity.className='activity';const label=document.createElement('span');label.textContent='Sprite tools';activity.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activity.append(chip)});body.append(activity)}row.append(body)}else{row.textContent=text}messagesEl.append(row);row.scrollIntoView({behavior:'smooth',block:'end'});return row}
-  function restore(){if(transcript.length)transcript.forEach(m=>{const row=render(m.role,m.content,m.tools||[]);if(m.report){const content=row.querySelector('.bubble').lastElementChild;content.replaceChildren(reportCard(m.report))}})}
-  restore();
-  document.querySelectorAll('.suggestion').forEach(b=>b.onclick=()=>{input.value=b.textContent;input.focus()});
-  document.getElementById('newChat').onclick=()=>{transcript=[];messageHistory='';try{sessionStorage.removeItem('reusecode-transcript');sessionStorage.removeItem('reusecode-history')}catch{}messagesEl.replaceChildren();welcome.hidden=false;input.focus()};
-  async function submitMessage(){const text=input.value.trim();if(!text||send.disabled)return;input.value='';send.disabled=true;render('user',text);transcript.push({role:'user',content:text});writeSession('reusecode-transcript',JSON.stringify(transcript));const pending=render('assistant','Starting the Gemini agent in your Sprite…');const body=pending.querySelector('.bubble');const content=body.lastElementChild;const activities=document.createElement('div');activities.className='activity';body.append(activities);
-    try {
-      const resp=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,message_history:messageHistory})});
-      if(!resp.ok)throw new Error((await resp.text())||('HTTP '+resp.status));
-      const reader=resp.body.getReader(),dec=new TextDecoder();let buf='',tools=[];
-      for(;;){const part=await reader.read();if(part.done)break;buf+=dec.decode(part.value,{stream:true});let idx;while((idx=buf.indexOf('\n\n'))>=0){const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);for(const line of chunk.split('\n')){if(!line.startsWith('data: '))continue;const ev=JSON.parse(line.slice(6));if(ev.stage==='tool'){tools.push(ev.message);activities.replaceChildren();const label=document.createElement('span');label.textContent='Used';activities.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activities.append(chip)})}else if(ev.stage==='done'){content.textContent=ev.response||'No response returned.';messageHistory=ev.message_history||messageHistory;writeSession('reusecode-history',messageHistory);transcript.push({role:'assistant',content:content.textContent,tools});writeSession('reusecode-transcript',JSON.stringify(transcript))}else if(ev.stage==='error'){content.textContent='Error: '+ev.message;content.classList.add('error')}}}}
-    }catch(err){content.textContent='The agent could not finish this turn: '+err.message;content.classList.add('error');transcript.push({role:'assistant',content:content.textContent});writeSession('reusecode-transcript',JSON.stringify(transcript))}
-    finally {
-      send.disabled=false;input.focus();
+'use strict';
+const $ = id => document.getElementById(id);
+const messagesEl=$('messages'), welcomeEl=$('welcome'), inputEl=$('msgInput');
+const sendBtn=$('sendBtn'), planBtn=$('planBtn');
+const pipelineBody=$('pipelineBody'), emptyPipeline=$('emptyPipeline');
+const spriteDot=$('spriteDot'), spriteLabel=$('spriteLabel');
+
+// ── session persistence ──────────────────────────────────────────────────────
+function ss(k,fb){try{return sessionStorage.getItem(k)||fb}catch{return fb}}
+function sw(k,v){try{sessionStorage.setItem(k,v)}catch{}}
+let history_=ss('rc-hist','');
+let transcript_;
+try{transcript_=JSON.parse(ss('rc-tx','[]'));if(!Array.isArray(transcript_))transcript_=[]}catch{transcript_=[]}
+
+// ── sprite status ────────────────────────────────────────────────────────────
+function setSpriteRunning(){spriteDot.classList.remove('idle');spriteLabel.textContent='Sprite · running'}
+function setSpriteIdle(){spriteDot.classList.add('idle');spriteLabel.textContent='Sprite · idle'}
+
+// ── pipeline trace ────────────────────────────────────────────────────────────
+const STAGE_ICONS={connector:'🔌',discovery:'🔍',metadata:'📋',inspect:'📄',evaluate:'⚖️',vectors:'🧠',verdict:'🏁',implement:'⚙️',sprite:'🛰',tool:'🔧',heartbeat:'·',error:'✗',done:'✓'};
+const STAGE_LABELS={connector:'Connector',discovery:'Discovery',metadata:'Metadata',inspect:'Inspect',evaluate:'Evaluate',vectors:'Vectors',verdict:'Verdict',implement:'Implement',sprite:'Sprite',tool:'Tool call',heartbeat:'Heartbeat',error:'Error',done:'Done'};
+let currentStageEl=null, currentStageName='', toolPillsEl=null;
+
+function getOrCreateStage(name){
+  if(currentStageName===name&&currentStageEl)return currentStageEl;
+  emptyPipeline.hidden=true;
+  const el=document.createElement('div');el.className='stage';
+  el.innerHTML=`<div class="stage-icon running">${STAGE_ICONS[name]||'·'}</div>
+    <div class="stage-body">
+      <div class="stage-name">${STAGE_LABELS[name]||name}</div>
+      <div class="stage-detail" id="sd-${Date.now()}"></div>
+    </div>
+    <div class="stage-time"></div>`;
+  pipelineBody.appendChild(el);
+  el._start=Date.now();
+  currentStageEl=el;currentStageName=name;toolPillsEl=null;
+  return el;
+}
+function finishStage(el,ok=true){
+  if(!el)return;
+  el.querySelector('.stage-icon').className='stage-icon '+(ok?'done':'error');
+  const elapsed=((Date.now()-el._start)/1000).toFixed(1);
+  el.querySelector('.stage-time').textContent=elapsed+'s';
+}
+function pushStage(stage,message){
+  if(stage==='heartbeat')return;
+  if(stage==='tool'){
+    // tool calls accumulate as pills under the current agent stage
+    if(!toolPillsEl){
+      toolPillsEl=document.createElement('div');toolPillsEl.className='tool-calls';
+      pipelineBody.appendChild(toolPillsEl);
+    }
+    const pill=document.createElement('span');pill.className='tool-pill';pill.textContent=message||stage;
+    toolPillsEl.appendChild(pill);
+    return;
+  }
+  if(currentStageEl&&currentStageName!==stage)finishStage(currentStageEl);
+  const el=getOrCreateStage(stage);
+  el.querySelector('.stage-detail').textContent=message||'';
+  if(stage==='done'||stage==='error'){finishStage(el,stage!=='error');currentStageEl=null;currentStageName=''}
+  pipelineBody.scrollTop=pipelineBody.scrollHeight;
+}
+function pushVerdictBanner(r){
+  if(!r||!r.plan)return;
+  const v=(r.plan.recommended_verdict||'').toLowerCase().replace(/[^a-z]/g,'');
+  const b=document.createElement('div');
+  b.className='verdict-banner v-'+v;
+  b.innerHTML=`<div class="verdict-label">${r.plan.recommended_verdict||'Verdict'}</div>
+    ${r.plan.recommended_repository?`<div class="verdict-repo">${esc(r.plan.recommended_repository)}</div>`:''}
+    ${r.plan.summary?`<div class="verdict-summary">${esc(r.plan.summary.slice(0,200)+(r.plan.summary.length>200?'…':''))}</div>`:''}`;
+  pipelineBody.appendChild(b);
+  pipelineBody.scrollTop=pipelineBody.scrollHeight;
+}
+function clearTrace(){
+  pipelineBody.innerHTML='';pipelineBody.appendChild(emptyPipeline);
+  emptyPipeline.hidden=false;currentStageEl=null;currentStageName='';toolPillsEl=null;
+}
+
+// ── utilities ────────────────────────────────────────────────────────────────
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function mdInline(t){return esc(t).replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/\*([^*]+)\*/g,'<em>$1</em>')}
+function md(src){
+  const lines=String(src||'').replace(/\r\n/g,'\n').split('\n');
+  let out='',inCode=false,buf=[],inList=false,lang='';
+  const closeList=()=>{if(inList){out+='</ul>';inList=false}};
+  for(const line of lines){
+    const fence=line.match(/^\s*```(\w*)/);
+    if(fence){
+      if(inCode){
+        out+=`<div class="codewrap"><button class="copy-btn" type="button">Copy</button><pre><code>${esc(buf.join('\n'))}</code></pre></div>`;
+        buf=[];inCode=false;lang='';
+      }else{closeList();inCode=true;lang=fence[1]}
+      continue;
+    }
+    if(inCode){buf.push(line);continue}
+    if(/^\s*[-*]\s+/.test(line)){if(!inList){out+='<ul>';inList=true}out+='<li>'+mdInline(line.replace(/^\s*[-*]\s+/,''))+'</li>';continue}
+    closeList();
+    const h=line.match(/^(#{1,4})\s+(.*)/);
+    if(h){out+=`<h${h[1].length+1}>${mdInline(h[2])}</h${h[1].length+1}>`;continue}
+    if(line.trim()==='')continue;
+    out+='<p>'+mdInline(line)+'</p>';
+  }
+  if(inCode)out+=`<div class="codewrap"><pre><code>${esc(buf.join('\n'))}</code></pre></div>`;
+  closeList();return out;
+}
+
+// ── report card ───────────────────────────────────────────────────────────────
+function reportCard(r){
+  r=r||{};
+  const wrap=document.createElement('div');wrap.className='report-card';
+  const verdict=(r.plan&&r.plan.recommended_verdict)||'InsufficientEvidence';
+  const vc='v-'+verdict.toLowerCase().replace(/[^a-z]/g,'');
+  const verdictColors={
+    'v-use':'background:#0f1f10;border-color:#1e3d1e;color:#7bc96f',
+    'v-fork':'background:#1f1a0e;border-color:#3d3010;color:#d4a843',
+    'v-combine':'background:#0e1525;border-color:#1a2e50;color:#6b9ff0',
+    'v-build':'background:#0e1525;border-color:#1a2a4a;color:#6b9ff0',
+    'v-insufficientevidence':'background:#1e0f10;border-color:#3d1a1c;color:#e06c75',
+  };
+  const vs=verdictColors[vc]||'';
+  // header
+  const head=document.createElement('div');head.className='rc-head';
+  const badge=document.createElement('span');badge.className='rc-verdict';badge.setAttribute('style',vs);badge.textContent=verdict;
+  const title=document.createElement('span');title.className='rc-title';title.textContent=(r.spec&&r.spec.title)||'Reuse report';
+  head.append(badge,title);wrap.append(head);
+  // body
+  const body=document.createElement('div');body.className='rc-body';
+  const p=r.plan;
+  if(p){
+    if(p.recommended_repository){
+      const repo=document.createElement('div');repo.className='rc-foundation';
+      repo.textContent=p.recommended_repository+(p.recommended_commit?' @ '+String(p.recommended_commit).slice(0,10):'');
+      body.append(repo);
+    }
+    if(p.summary){const s=document.createElement('div');s.className='rc-summary';s.textContent=p.summary;body.append(s)}
+    if(p.next_steps&&p.next_steps.length){
+      const sec=document.createElement('div');
+      sec.innerHTML='<div class="rc-section-label">Next steps</div>';
+      const ul=document.createElement('ul');ul.className='rc-list';
+      p.next_steps.forEach(i=>{const li=document.createElement('li');li.textContent=i;ul.append(li)});
+      sec.append(ul);body.append(sec);
+    }
+    if(p.risks&&p.risks.length){
+      const sec=document.createElement('div');
+      sec.innerHTML='<div class="rc-section-label">Risks</div>';
+      const ul=document.createElement('ul');ul.className='rc-list';
+      p.risks.forEach(i=>{const li=document.createElement('li');li.textContent=i;ul.append(li)});
+      sec.append(ul);body.append(sec);
     }
   }
-  async function submitReport(){const text=input.value.trim();if(!text||send.disabled)return;input.value='';send.disabled=true;render('user',text);transcript.push({role:'user',content:text});writeSession('reusecode-transcript',JSON.stringify(transcript));const row=render('assistant','Running the reuse research pipeline inside your Sprite…');const content=row.querySelector('.bubble').lastElementChild;
-    try {
-      const resp=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idea:text})});
-      const data=await resp.json().catch(()=>({}));
-      if(!resp.ok)throw new Error(data.error||('HTTP '+resp.status));
-      content.replaceChildren(reportCard(data.report));
-      transcript.push({role:'assistant',content:'Reuse report',report:data.report});writeSession('reusecode-transcript',JSON.stringify(transcript))
-    }catch(err){content.textContent='The research run failed: '+err.message;content.classList.add('error')}
-    finally {
-      send.disabled=false;input.focus();
-    }
+  const evals=(r.evaluations||[]).slice().sort((a,b)=>(b.score||0)-(a.score||0));
+  if(evals.length){
+    const sec=document.createElement('div');
+    sec.innerHTML='<div class="rc-section-label">Candidates</div>';
+    const cw=document.createElement('div');cw.className='cands-wrap';
+    evals.forEach(ev=>{
+      const c=document.createElement('div');c.className='cand-card';
+      c.innerHTML=`<div class="cand-top"><span class="cand-name">${esc(ev.full_name||'unknown')}</span><span class="cand-score">${ev.score==null?'':ev.score}</span></div>
+        <div class="cand-meta">${esc([ev.verdict,ev.license_spdx||'',ev.commit_sha?String(ev.commit_sha).slice(0,10):''].filter(Boolean).join(' · '))}</div>`;
+      (ev.feature_breakdown||[]).forEach(f=>{
+        const row=document.createElement('div');row.className='feat-row';
+        const st=String(f.status||'').toLowerCase();
+        const stClass=st==='covered'?'covered':st==='partial'?'partial':'missing';
+        row.innerHTML=`<span class="feat-name">${esc(f.feature_name)}</span>
+          <span class="feat-status ${stClass}">${esc(f.status)}</span>
+          <span class="feat-ev">${esc(f.evidence_type+(f.evidence_location?' @ '+f.evidence_location:''))}</span>`;
+        c.append(row);
+      });
+      cw.append(c);
+    });
+    sec.append(cw);body.append(sec);
   }
-  document.getElementById('plan').addEventListener('click',submitReport);
-  messagesEl.addEventListener('click',e=>{const b=e.target;if(b&&b.classList&&b.classList.contains('copy')){const code=b.parentElement.querySelector('code');if(code&&navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(code.textContent)}b.textContent='Copied';setTimeout(()=>{b.textContent='Copy'},1200)}});
-  send.addEventListener('click',submitMessage);
-  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submitMessage()}});
+  wrap.append(body);
+  return wrap;
+}
+
+// ── render messages ───────────────────────────────────────────────────────────
+function appendUserMsg(text){
+  welcomeEl.hidden=true;
+  const el=document.createElement('div');el.className='msg-user';el.textContent=text;
+  messagesEl.append(el);el.scrollIntoView({behavior:'smooth',block:'end'});return el;
+}
+function appendAgentMsg(){
+  welcomeEl.hidden=true;
+  const row=document.createElement('div');row.className='msg-agent';
+  row.innerHTML=`<div class="agent-avatar">R</div>
+    <div class="agent-body">
+      <div class="agent-name">ReuseCode</div>
+      <div class="agent-content pending" id="ac-${Date.now()}"></div>
+    </div>`;
+  messagesEl.append(row);
+  const content=row.querySelector('.agent-content');
+  const liveLog=document.createElement('div');liveLog.className='live-log';
+  liveLog.innerHTML='<div class="live-log-head"><span style="color:var(--accent)">▶</span> Running…</div><div class="live-log-entries" id="ll-'+Date.now()+'"></div>';
+  content.after(liveLog);
+  row.scrollIntoView({behavior:'smooth',block:'end'});
+  return {row,content,liveLog,llEntries:liveLog.querySelector('.live-log-entries')};
+}
+function addLiveLogEntry(el,stage,message){
+  if(stage==='heartbeat')return;
+  const e=document.createElement('div');e.className='log-entry';
+  e.innerHTML=`<span class="log-stage">${esc(stage)}</span><span class="log-msg">${esc(message||'')}</span>`;
+  el.append(e);el.scrollTop=el.scrollHeight;
+}
+function restoreTranscript(){
+  transcript_.forEach(m=>{
+    if(m.role==='user'){appendUserMsg(m.content)}
+    else{
+      welcomeEl.hidden=true;
+      const row=document.createElement('div');row.className='msg-agent';
+      row.innerHTML=`<div class="agent-avatar">R</div><div class="agent-body"><div class="agent-name">ReuseCode</div><div class="agent-content"></div></div>`;
+      messagesEl.append(row);
+      const c=row.querySelector('.agent-content');
+      if(m.report){c.replaceChildren(reportCard(m.report))}
+      else{c.classList.add('md');c.innerHTML=md(m.content)}
+    }
+  });
+}
+restoreTranscript();
+
+// ── new session ──────────────────────────────────────────────────────────────
+$('newBtn').onclick=()=>{
+  transcript_=[];history_='';
+  try{sessionStorage.removeItem('rc-tx');sessionStorage.removeItem('rc-hist')}catch{}
+  messagesEl.innerHTML='';messagesEl.appendChild(welcomeEl);welcomeEl.hidden=false;
+  clearTrace();setSpriteIdle();inputEl.value='';inputEl.focus();
+};
+$('clearTrace').onclick=clearTrace;
+
+// ── suggestions ───────────────────────────────────────────────────────────────
+document.querySelectorAll('.sug').forEach(b=>b.onclick=()=>{inputEl.value=b.textContent.trim();inputEl.focus()});
+
+// ── copy buttons (delegated) ─────────────────────────────────────────────────
+messagesEl.addEventListener('click',e=>{
+  if(e.target.classList.contains('copy-btn')){
+    const code=e.target.closest('.codewrap')&&e.target.closest('.codewrap').querySelector('code');
+    if(code&&navigator.clipboard){navigator.clipboard.writeText(code.textContent)}
+    e.target.textContent='Copied';setTimeout(()=>e.target.textContent='Copy',1500);
+  }
+});
+
+// ── submit ────────────────────────────────────────────────────────────────────
+function setBusy(v){sendBtn.disabled=v;planBtn.disabled=v;if(v)setSpriteRunning();else setSpriteIdle()}
+
+async function submitChat(){
+  const text=inputEl.value.trim();if(!text||sendBtn.disabled)return;
+  inputEl.value='';setBusy(true);
+  appendUserMsg(text);
+  transcript_.push({role:'user',content:text});sw('rc-tx',JSON.stringify(transcript_));
+  clearTrace();
+  const {content,liveLog,llEntries}=appendAgentMsg();
+  content.textContent='';
+  let tools=[];
+  try{
+    const resp=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({message:text,message_history:history_})});
+    if(!resp.ok)throw new Error((await resp.text())||'HTTP '+resp.status);
+    const reader=resp.body.getReader(),dec=new TextDecoder();let buf='';
+    for(;;){
+      const {done,value}=await reader.read();if(done)break;
+      buf+=dec.decode(value,{stream:true});
+      let idx;
+      while((idx=buf.indexOf('\n\n'))>=0){
+        const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);
+        for(const line of chunk.split('\n')){
+          if(!line.startsWith('data: '))continue;
+          let ev;try{ev=JSON.parse(line.slice(6))}catch{continue}
+          pushStage(ev.stage,ev.message||ev.response||'');
+          addLiveLogEntry(llEntries,ev.stage,ev.message||'');
+          if(ev.stage==='tool')tools.push(ev.message||'');
+          if(ev.stage==='done'){
+            liveLog.remove();
+            const resp_text=ev.response||'';
+            content.classList.remove('pending');
+            content.classList.add('md');
+            content.innerHTML=md(resp_text);
+            history_=ev.message_history||history_;sw('rc-hist',history_);
+            transcript_.push({role:'assistant',content:resp_text,tools});
+            sw('rc-tx',JSON.stringify(transcript_));
+          }
+          if(ev.stage==='error'){
+            liveLog.remove();
+            content.classList.remove('pending');content.classList.add('error');
+            content.textContent='Error: '+(ev.message||'unknown error');
+            transcript_.push({role:'assistant',content:content.textContent});
+            sw('rc-tx',JSON.stringify(transcript_));
+          }
+        }
+      }
+    }
+  }catch(err){
+    liveLog.remove();
+    content.classList.remove('pending');content.classList.add('error');
+    content.textContent='Could not reach the agent: '+err.message;
+    transcript_.push({role:'assistant',content:content.textContent});
+    sw('rc-tx',JSON.stringify(transcript_));
+  }finally{setBusy(false);inputEl.focus()}
+}
+
+async function submitPlan(){
+  const text=inputEl.value.trim();if(!text||planBtn.disabled)return;
+  inputEl.value='';setBusy(true);
+  appendUserMsg(text);
+  transcript_.push({role:'user',content:text});sw('rc-tx',JSON.stringify(transcript_));
+  clearTrace();
+  pushStage('discovery','Running full research pipeline…');
+  const {content,liveLog}=appendAgentMsg();
+  content.textContent='';
+  try{
+    const resp=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({idea:text,implement:false})});
+    const data=await resp.json().catch(()=>({}));
+    if(!resp.ok)throw new Error(data.error||'HTTP '+resp.status);
+    liveLog.remove();
+    content.classList.remove('pending');
+    content.replaceChildren(reportCard(data.report||{}));
+    if(data.report)pushVerdictBanner(data.report);
+    finishStage(currentStageEl);currentStageEl=null;currentStageName='';
+    transcript_.push({role:'assistant',content:'Research report',report:data.report||{}});
+    sw('rc-tx',JSON.stringify(transcript_));
+  }catch(err){
+    liveLog.remove();
+    content.classList.remove('pending');content.classList.add('error');
+    content.textContent='Research failed: '+err.message;
+    pushStage('error',err.message);
+    transcript_.push({role:'assistant',content:content.textContent});
+    sw('rc-tx',JSON.stringify(transcript_));
+  }finally{setBusy(false);inputEl.focus()}
+}
+
+sendBtn.addEventListener('click',submitChat);
+planBtn.addEventListener('click',submitPlan);
+inputEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submitChat()}});
 </script>
 </body>
 </html>

@@ -123,4 +123,4 @@ def test_page_keeps_javascript_escapes_raw() -> None:
     # The page must be a raw string, otherwise ``\n`` collapses into a real
     # newline and the embedded JavaScript fails to parse.
     assert "indexOf('\\n\\n')" in _CHAT_PAGE
-    assert "split('\\n')" in _CHAT_PAGE
+    assert ".split('\\n')" in _CHAT_PAGE
