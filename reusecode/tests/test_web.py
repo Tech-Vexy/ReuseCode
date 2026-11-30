@@ -55,17 +55,37 @@ def test_unknown_get_is_404(web_url: str) -> None:
     assert httpx.get(f"{web_url}/nope", timeout=5).status_code == 404
 
 
+def test_root_with_query_string_serves_page(web_url: str) -> None:
+    """/?  must serve the page, not a 404 (guards against Fly redirect loops)."""
+    resp = httpx.get(f"{web_url}/?", timeout=5)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+
+
 def test_chat_rejects_non_same_origin_requests(web_url: str) -> None:
+    # No Origin header → rejected.
     resp = httpx.post(f"{web_url}/api/chat", json={"message": "hi"}, timeout=5)
     assert resp.status_code == 401
     assert "same-origin" in resp.json()["error"]
 
 
+def test_chat_rejects_cross_origin_requests(web_url: str) -> None:
+    # Mismatched Origin → rejected.
+    resp = httpx.post(
+        f"{web_url}/api/chat",
+        json={"message": "hi"},
+        headers={"Origin": "https://evil.example.com"},
+        timeout=5,
+    )
+    assert resp.status_code == 401
+
+
 def test_chat_rejects_empty_message_from_the_browser(web_url: str) -> None:
+    # Sec-Fetch-Site is no longer required; Origin matching is enough.
     resp = httpx.post(
         f"{web_url}/api/chat",
         json={"message": "   "},
-        headers={"Origin": web_url, "Sec-Fetch-Site": "same-origin"},
+        headers={"Origin": web_url},
         timeout=5,
     )
     assert resp.status_code == 400
@@ -76,7 +96,7 @@ def test_chat_rejects_non_object_body(web_url: str) -> None:
     resp = httpx.post(
         f"{web_url}/api/chat",
         content="[1,2,3]",
-        headers={"Origin": web_url, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+        headers={"Origin": web_url, "Content-Type": "application/json"},
         timeout=5,
     )
     assert resp.status_code == 400

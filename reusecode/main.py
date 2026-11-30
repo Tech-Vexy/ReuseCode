@@ -330,9 +330,11 @@ def _make_handler(page: str):
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in {"/", "/index.html"}:
+            # Strip any query string so /?  and / both serve the page.
+            path = self.path.split("?", 1)[0]
+            if path in {"/", "/index.html"}:
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
-            elif self.path == "/healthz":
+            elif path == "/healthz":
                 self._send(200, b'{"status":"ok"}', "application/json")
             else:
                 self._send(404, b"not found", "text/plain")
@@ -344,11 +346,15 @@ def _make_handler(page: str):
 
             origin = self.headers.get("Origin", "")
             host = self.headers.get("Host", "")
+            # Fly.io's proxy strips Sec-Fetch-* headers, so we cannot rely on
+            # Sec-Fetch-Site for same-origin enforcement. Matching Origin against
+            # Host is sufficient: the browser always sends Origin on cross-origin
+            # POST requests, and same-origin fetches match the page's host.
+            # /api/run is unauthenticated (deterministic pipeline, no secrets).
             same_origin_browser = (
                 self.path == "/api/chat"
                 and bool(host)
                 and origin in {f"https://{host}", f"http://{host}"}
-                and self.headers.get("Sec-Fetch-Site") == "same-origin"
             )
             if self.path == "/api/chat" and not same_origin_browser:
                 self._send(401, b'{"error":"same-origin browser request required"}', "application/json")
