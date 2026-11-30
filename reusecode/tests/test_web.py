@@ -1,0 +1,106 @@
+"""Offline tests for the built-in web interface.
+
+These drive the real request handler over an ephemeral loopback server, so they
+need no Sprite, no GitHub credentials and no network access. Requests that would
+reach the Sprite pipeline are stopped at validation, which is exactly the
+behaviour the browser relies on.
+"""
+
+from __future__ import annotations
+
+import threading
+from http.server import ThreadingHTTPServer
+
+import httpx
+import pytest
+
+from reusecode.main import _CHAT_PAGE, _make_handler
+
+
+@pytest.fixture()
+def web_url():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(_CHAT_PAGE))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_root_serves_the_chat_page(web_url: str) -> None:
+    resp = httpx.get(f"{web_url}/", timeout=5)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    body = resp.text
+    assert "<!doctype html>" in body
+    assert 'id="messages"' in body
+    assert "Research plan" in body
+
+
+def test_index_html_is_served_like_root(web_url: str) -> None:
+    assert httpx.get(f"{web_url}/index.html", timeout=5).status_code == 200
+
+
+def test_healthz(web_url: str) -> None:
+    resp = httpx.get(f"{web_url}/healthz", timeout=5)
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_unknown_get_is_404(web_url: str) -> None:
+    assert httpx.get(f"{web_url}/nope", timeout=5).status_code == 404
+
+
+def test_chat_rejects_non_same_origin_requests(web_url: str) -> None:
+    resp = httpx.post(f"{web_url}/api/chat", json={"message": "hi"}, timeout=5)
+    assert resp.status_code == 401
+    assert "same-origin" in resp.json()["error"]
+
+
+def test_chat_rejects_empty_message_from_the_browser(web_url: str) -> None:
+    resp = httpx.post(
+        f"{web_url}/api/chat",
+        json={"message": "   "},
+        headers={"Origin": web_url, "Sec-Fetch-Site": "same-origin"},
+        timeout=5,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "message is required"
+
+
+def test_chat_rejects_non_object_body(web_url: str) -> None:
+    resp = httpx.post(
+        f"{web_url}/api/chat",
+        content="[1,2,3]",
+        headers={"Origin": web_url, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+        timeout=5,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "request body must be a JSON object"
+
+
+def test_run_validates_the_implement_flag(web_url: str) -> None:
+    resp = httpx.post(f"{web_url}/api/run", json={"idea": "a small tool", "implement": "yes"}, timeout=5)
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "implement must be a boolean"
+
+
+def test_run_requires_an_idea(web_url: str) -> None:
+    resp = httpx.post(f"{web_url}/api/run", json={"idea": ""}, timeout=5)
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "message is required"
+
+
+def test_unknown_post_is_404(web_url: str) -> None:
+    assert httpx.post(f"{web_url}/api/nope", json={}, timeout=5).status_code == 404
+
+
+def test_page_keeps_javascript_escapes_raw() -> None:
+    # The page must be a raw string, otherwise ``\n`` collapses into a real
+    # newline and the embedded JavaScript fails to parse.
+    assert "indexOf('\\n\\n')" in _CHAT_PAGE
+    assert "split('\\n')" in _CHAT_PAGE

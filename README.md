@@ -85,6 +85,17 @@ The chat agent researches GitHub before implementation and keeps the complete
 conversation in the browser session. Ask it to compare or plan first; tell it
 when you want it to clone a selected foundation and change code.
 
+The page has two actions:
+
+* **Send** runs a multi-turn Gemini turn through the Sprite (`POST /api/chat`,
+  streamed as Server-Sent Events). Replies render lightweight Markdown, with
+  fenced code blocks that have a copy button, and the Sprite tools used appear
+  as chips under the message.
+* **Research plan** runs the full discovery-and-evaluation pipeline and renders
+  the resulting report card — verdict, recommended foundation, per-candidate
+  scores with license and per-feature evidence, risks and next steps
+  (`POST /api/run`, the deterministic report as JSON).
+
 From a coding agent or another service, send:
 
 ```bash

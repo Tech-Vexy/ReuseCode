@@ -286,11 +286,13 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _serve_deterministic(host: str, port: int) -> int:
-    """Serve the browser chat and authenticated JSON API over the pipeline."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+def _make_handler(page: str):
+    """Build the request handler that serves the page and JSON API.
 
-    page = _CHAT_PAGE
+    Kept separate from :func:`_serve_deterministic` so tests can drive it with
+    an ephemeral server without blocking on ``serve_forever``.
+    """
+    from http.server import BaseHTTPRequestHandler
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, content_type: str) -> None:
@@ -416,7 +418,14 @@ def _serve_deterministic(host: str, port: int) -> int:
         def log_message(self, *args: object) -> None:  # keep the console quiet
             return
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    return Handler
+
+
+def _serve_deterministic(host: str, port: int) -> int:
+    """Serve the browser chat and authenticated JSON API over the pipeline."""
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer((host, port), _make_handler(_CHAT_PAGE))
     print(f"ReuseCode web service running at http://{host}:{port} (Ctrl+C to stop)")
     try:
         server.serve_forever()
@@ -640,7 +649,7 @@ def _parse_env(pairs: list[str] | None) -> dict[str, str]:
     return env
 
 
-_CHAT_PAGE = """<!doctype html>
+_CHAT_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -658,6 +667,14 @@ _CHAT_PAGE = """<!doctype html>
   .conversation{width:min(860px,100%);margin:0 auto;flex:1;padding:32px 28px 24px;display:flex;flex-direction:column}.welcome{margin:auto 0;text-align:center;padding:40px 0 28px}.eyebrow{color:var(--accent);font-size:12px;font-weight:650;letter-spacing:.13em;text-transform:uppercase}.welcome h1{font-size:clamp(30px,5vw,46px);line-height:1.1;letter-spacing:-.055em;margin:14px 0 12px}.welcome p{color:var(--muted);max-width:560px;margin:0 auto 27px}.suggestions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;max-width:680px;margin:0 auto}.suggestion{border:1px solid var(--line);background:#171a20;color:#dfe3ec;border-radius:12px;text-align:left;padding:13px 15px;font:13px/1.45 inherit;cursor:pointer}
   #messages{display:flex;flex-direction:column;gap:22px;padding:8px 0 24px}.message{max-width:100%;display:flex;gap:12px;align-items:flex-start}.message.user{align-self:flex-end;max-width:min(78%,680px);background:#252a34;border:1px solid #333946;border-radius:17px 17px 4px 17px;padding:12px 15px}.avatar{flex:0 0 28px;height:28px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-size:12px;font-weight:800}.bubble{min-width:0;flex:1;padding:3px 0;white-space:pre-wrap;overflow-wrap:anywhere}.agent-name{font-size:12px;color:var(--muted);margin:0 0 5px}.activity{font-size:12px;color:var(--muted);margin-top:9px;display:flex;flex-wrap:wrap;gap:6px}.chip{border:1px solid var(--line);border-radius:99px;padding:2px 8px;color:#c0c6d3}.error{color:#ffaaa5}
   .composer-wrap{position:sticky;bottom:0;background:linear-gradient(transparent,var(--bg) 18%);padding:20px 0 10px}.composer{background:#1b1e25;border:1px solid #383d49;border-radius:16px;padding:10px 12px 9px;box-shadow:0 10px 35px #0003}.composer:focus-within{border-color:#69784f}.composer textarea{display:block;width:100%;resize:vertical;min-height:56px;max-height:220px;border:0;outline:0;background:transparent;color:var(--text);font:inherit;padding:7px 7px}.composer textarea::placeholder{color:#777f8f}.compose-foot{display:flex;align-items:center;justify-content:space-between;padding:2px 3px 0 7px;color:var(--muted);font-size:11px}.send{border:0;border-radius:9px;background:var(--accent);color:var(--accent-ink);font:700 13px inherit;padding:8px 14px;cursor:pointer}.send:disabled{opacity:.55;cursor:wait}.footer-note{text-align:center;color:#767e8c;font-size:11px;padding:4px 0 6px}
+  .compose-actions{display:flex;gap:8px}.message.user{white-space:pre-wrap}.plan{border:1px solid #3a404d;background:#232833;color:#dfe3ec;border-radius:9px;font:600 13px inherit;padding:8px 12px;cursor:pointer}.plan:hover{border-color:#596174}
+  .md p{margin:0 0 9px}.md h2,.md h3,.md h4{margin:12px 0 6px;letter-spacing:-.02em}.md ul{margin:0 0 9px;padding-left:20px}.md li{margin:2px 0}.md code{background:#12141a;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+  .codewrap{position:relative;margin:8px 0}.codewrap pre{margin:0;background:#0e1015;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto}.codewrap code{background:none;border:0;padding:0;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}.copy{position:absolute;top:8px;right:8px;border:1px solid #3a404d;background:#1c2029;color:#c4cad6;border-radius:7px;font:11px inherit;padding:3px 8px;cursor:pointer}.copy:hover{border-color:#596174}
+  .report{border:1px solid var(--line);background:#14161c;border-radius:13px;padding:14px 15px;margin-top:6px}.report-head{display:flex;align-items:center;gap:9px;margin-bottom:9px}.report-title{font-weight:650}
+  .verdict{font:700 11px inherit;letter-spacing:.06em;text-transform:uppercase;padding:3px 9px;border-radius:99px;border:1px solid #3a404d;color:#dfe3ec}.v-use{background:#1d2c16;border-color:#3f6b26;color:#b7f36b}.v-fork{background:#2a2411;border-color:#6b5a1f;color:#f0d27a}.v-combine{background:#16222c;border-color:#28506b;color:#8fc6f0}.v-build{background:#1b2030;border-color:#3b477a;color:#9bbcff}.v-insufficientevidence{background:#241a1a;border-color:#6b2f2f;color:#ffaaa5}
+  .report-summary{margin:4px 0 10px;color:#d7dbe4}.report-sub{margin:11px 0 5px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.1em}.report-list{margin:0;padding-left:19px}.report-list li{margin:3px 0}.kv{margin:3px 0;color:#d7dbe4}.kv b{color:var(--muted);font-weight:600;margin-right:6px}
+  .cand{border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin:7px 0;background:#171a21}.cand-top{display:flex;justify-content:space-between;gap:10px;font-weight:600}.cand-meta{color:var(--muted);font-size:12px;margin:3px 0 6px}.score{color:var(--accent);font-variant-numeric:tabular-nums}
+  .fit{display:flex;gap:8px;align-items:baseline;font-size:12px;margin:2px 0;flex-wrap:wrap}.fit-covered{color:#b7f36b}.fit-partial{color:#f0d27a}.fit-missing{color:#ffaaa5}.fit-ev{color:var(--muted);margin-left:auto}
   @media(max-width:720px){.layout{grid-template-columns:1fr}aside{display:none}.conversation{padding:22px 16px 16px}.top{padding:0 18px}.suggestions{grid-template-columns:1fr}.message.user{max-width:90%}.welcome{padding-top:22px}}
 </style>
 </head>
@@ -667,7 +684,7 @@ _CHAT_PAGE = """<!doctype html>
   <main><header class="top"><div class="top-title">Coding workspace</div><div class="status"><span class="dot"></span> Sprite ready&nbsp; · &nbsp;Gemini</div></header>
     <section class="conversation"><div id="welcome" class="welcome"><div class="eyebrow">Reuse before you build</div><h1>What are we making?</h1><p>Describe the project or coding task. ReuseCode researches GitHub implementations first, explains its evidence, then works in the Sprite when you ask it to build.</p><div class="suggestions"><button class="suggestion">Find a solid Python + SQLite school management foundation, then add student enrollment and academic reports.</button><button class="suggestion">Compare open-source issue trackers for a small team. Inspect their tests, licenses, and extension points.</button></div></div>
       <div id="messages" aria-live="polite" aria-label="Conversation"></div>
-      <div class="composer-wrap"><div id="form" class="composer" role="form"><textarea id="message" rows="2" placeholder="Ask ReuseCode to research a project or work on code…"></textarea><div class="compose-foot"><span>Enter to send · Shift + Enter for a new line</span><button class="send" id="send" type="button">Send&nbsp; ↗</button></div></div><div class="footer-note">Research and code execution run in an isolated Fly.io Sprite.</div></div>
+      <div class="composer-wrap"><div id="form" class="composer" role="form"><textarea id="message" rows="2" placeholder="Ask ReuseCode to research a project or work on code…"></textarea><div class="compose-foot"><span>Enter to send · Shift + Enter for a new line</span><span class="compose-actions"><button class="plan" id="plan" type="button">Research plan</button><button class="send" id="send" type="button">Send&nbsp; ↗</button></span></div></div><div class="footer-note">Research and code execution run in an isolated Fly.io Sprite.</div></div>
     </section>
   </main>
 </div>
@@ -677,8 +694,41 @@ _CHAT_PAGE = """<!doctype html>
   function writeSession(key,value){try{sessionStorage.setItem(key,value)}catch{}}
   let transcript;try{transcript=JSON.parse(readSession('reusecode-transcript','[]'));if(!Array.isArray(transcript))transcript=[]}catch{transcript=[]}
   let messageHistory=readSession('reusecode-history','');
-  function render(role,text,tools=[]){welcome.hidden=true;const row=document.createElement('div');row.className='message '+(role==='user'?'user':'assistant');if(role==='assistant'){const avatar=document.createElement('div');avatar.className='avatar';avatar.textContent='R';row.appendChild(avatar);const body=document.createElement('div');body.className='bubble';const name=document.createElement('div');name.className='agent-name';name.textContent='ReuseCode';body.append(name);const content=document.createElement('div');content.textContent=text;body.append(content);if(tools.length){const activity=document.createElement('div');activity.className='activity';const label=document.createElement('span');label.textContent='Sprite tools';activity.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activity.append(chip)});body.append(activity)}row.append(body)}else{row.textContent=text}messagesEl.append(row);row.scrollIntoView({behavior:'smooth',block:'end'});return row}
-  function restore(){if(transcript.length)transcript.forEach(m=>render(m.role,m.content,m.tools||[]))}
+  function esc(s){return String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+  function mdInline(t){return esc(t).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')}
+  function md(src){const lines=String(src||'').replace(/\r\n/g,'\n').split('\n');let out='',inCode=false,buf=[],inList=false;
+    const closeList=()=>{if(inList){out+='</ul>';inList=false}};
+    for(const line of lines){const fence=/^\s*```/.test(line);
+      if(fence){if(inCode){out+='<div class="codewrap"><button class="copy" type="button">Copy</button><pre><code>'+esc(buf.join('\n'))+'</code></pre></div>';buf=[];inCode=false}else{closeList();inCode=true}continue}
+      if(inCode){buf.push(line);continue}
+      if(/^\s*[-*]\s+/.test(line)){if(!inList){out+='<ul>';inList=true}out+='<li>'+mdInline(line.replace(/^\s*[-*]\s+/,''))+'</li>';continue}
+      closeList();
+      const h=line.match(/^(#{1,3})\s+(.*)$/);
+      if(h){const lvl=h[1].length+1;out+='<h'+lvl+'>'+mdInline(h[2])+'</h'+lvl+'>';continue}
+      if(line.trim()==='')continue;
+      out+='<p>'+mdInline(line)+'</p>'}
+    if(inCode)out+='<div class="codewrap"><pre><code>'+esc(buf.join('\n'))+'</code></pre></div>';
+    closeList();return out}
+  function subBlock(title,items){const d=document.createElement('div');const t=document.createElement('div');t.className='report-sub';t.textContent=title;d.append(t);const ul=document.createElement('ul');ul.className='report-list';items.forEach(i=>{const li=document.createElement('li');li.textContent=i;ul.append(li)});d.append(ul);return d}
+  function reportCard(r){r=r||{};const wrap=document.createElement('div');wrap.className='report';
+    const head=document.createElement('div');head.className='report-head';
+    const verdict=(r.plan&&r.plan.recommended_verdict)||'InsufficientEvidence';
+    const badge=document.createElement('span');badge.className='verdict v-'+String(verdict).toLowerCase().replace(/[^a-z]/g,'');badge.textContent=verdict;head.append(badge);
+    const title=document.createElement('span');title.className='report-title';title.textContent=(r.spec&&r.spec.title)||'Reuse report';head.append(title);wrap.append(head);
+    const p=r.plan;
+    if(p){if(p.recommended_repository){const kv=document.createElement('div');kv.className='kv';kv.innerHTML='<b>Foundation</b> '+esc(p.recommended_repository)+(p.recommended_commit?' @ '+esc(String(p.recommended_commit).slice(0,10)):'');wrap.append(kv)}
+      if(p.summary){const s=document.createElement('p');s.className='report-summary';s.textContent=p.summary;wrap.append(s)}
+      if(p.next_steps&&p.next_steps.length)wrap.append(subBlock('Next steps',p.next_steps));
+      if(p.risks&&p.risks.length)wrap.append(subBlock('Risks',p.risks))}
+    const evals=(r.evaluations||[]).slice().sort((a,b)=>(b.score||0)-(a.score||0));
+    if(evals.length){const t=document.createElement('div');t.className='report-sub';t.textContent='Candidate evidence';wrap.append(t);
+      evals.forEach(ev=>{const c=document.createElement('div');c.className='cand';const top=document.createElement('div');top.className='cand-top';const n=document.createElement('span');n.textContent=ev.full_name||'unknown';const sc=document.createElement('span');sc.className='score';sc.textContent=(ev.score==null?'':ev.score);top.append(n,sc);c.append(top);
+        const meta=document.createElement('div');meta.className='cand-meta';meta.textContent=[ev.verdict,ev.license_spdx||'license unknown',ev.commit_sha?String(ev.commit_sha).slice(0,10):''].filter(Boolean).join(' · ');c.append(meta);
+        (ev.feature_breakdown||[]).forEach(f=>{const row=document.createElement('div');row.className='fit';const fn=document.createElement('span');fn.textContent=f.feature_name;const st=document.createElement('span');st.className='fit-'+String(f.status||'').toLowerCase();st.textContent=f.status;const evd=document.createElement('span');evd.className='fit-ev';evd.textContent=f.evidence_type+(f.evidence_location?(' @ '+f.evidence_location):'');row.append(fn,st,evd);c.append(row)});
+        wrap.append(c)})}
+    return wrap}
+  function render(role,text,tools=[]){welcome.hidden=true;const row=document.createElement('div');row.className='message '+(role==='user'?'user':'assistant');if(role==='assistant'){const avatar=document.createElement('div');avatar.className='avatar';avatar.textContent='R';row.appendChild(avatar);const body=document.createElement('div');body.className='bubble';const name=document.createElement('div');name.className='agent-name';name.textContent='ReuseCode';body.append(name);const content=document.createElement('div');content.className='md';content.innerHTML=md(text);body.append(content);if(tools.length){const activity=document.createElement('div');activity.className='activity';const label=document.createElement('span');label.textContent='Sprite tools';activity.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activity.append(chip)});body.append(activity)}row.append(body)}else{row.textContent=text}messagesEl.append(row);row.scrollIntoView({behavior:'smooth',block:'end'});return row}
+  function restore(){if(transcript.length)transcript.forEach(m=>{const row=render(m.role,m.content,m.tools||[]);if(m.report){const content=row.querySelector('.bubble').lastElementChild;content.replaceChildren(reportCard(m.report))}})}
   restore();
   document.querySelectorAll('.suggestion').forEach(b=>b.onclick=()=>{input.value=b.textContent;input.focus()});
   document.getElementById('newChat').onclick=()=>{transcript=[];messageHistory='';try{sessionStorage.removeItem('reusecode-transcript');sessionStorage.removeItem('reusecode-history')}catch{}messagesEl.replaceChildren();welcome.hidden=false;input.focus()};
@@ -693,6 +743,20 @@ _CHAT_PAGE = """<!doctype html>
       send.disabled=false;input.focus();
     }
   }
+  async function submitReport(){const text=input.value.trim();if(!text||send.disabled)return;input.value='';send.disabled=true;render('user',text);transcript.push({role:'user',content:text});writeSession('reusecode-transcript',JSON.stringify(transcript));const row=render('assistant','Running the reuse research pipeline inside your Sprite…');const content=row.querySelector('.bubble').lastElementChild;
+    try {
+      const resp=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idea:text})});
+      const data=await resp.json().catch(()=>({}));
+      if(!resp.ok)throw new Error(data.error||('HTTP '+resp.status));
+      content.replaceChildren(reportCard(data.report));
+      transcript.push({role:'assistant',content:'Reuse report',report:data.report});writeSession('reusecode-transcript',JSON.stringify(transcript))
+    }catch(err){content.textContent='The research run failed: '+err.message;content.classList.add('error')}
+    finally {
+      send.disabled=false;input.focus();
+    }
+  }
+  document.getElementById('plan').addEventListener('click',submitReport);
+  messagesEl.addEventListener('click',e=>{const b=e.target;if(b&&b.classList&&b.classList.contains('copy')){const code=b.parentElement.querySelector('code');if(code&&navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(code.textContent)}b.textContent='Copied';setTimeout(()=>{b.textContent='Copy'},1200)}});
   send.addEventListener('click',submitMessage);
   input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submitMessage()}});
 </script>
