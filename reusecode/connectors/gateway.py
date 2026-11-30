@@ -109,8 +109,8 @@ async def discover_connector_gateway(
     """Discover a connector's gateway base URL from inside a Sprite.
 
     ``provider`` is the connector provider name (``"github"``, ``"pinecone"``,
-    ...). Returns ``None`` when not running inside a Sprite or when the
-    connector is not granted to this Sprite's access policy.
+    ``"openrouter"`` ...). Returns ``None`` when not running inside a Sprite or
+    when the connector is not granted to this Sprite's access policy.
     """
     owns = client is None
     http = client or httpx.AsyncClient(timeout=15.0)
@@ -127,3 +127,12 @@ async def discover_connector_gateway(
     finally:
         if owns:
             await http.aclose()
+
+
+async def discover_gemini_gateway(client: httpx.AsyncClient | None = None) -> str | None:
+    """Discover the Gemini connector's gateway URL from inside a Sprite.
+
+    Returns ``None`` when not running inside a Sprite or when the Gemini
+    connector (AI Inference → Gemini) is not granted to this Sprite.
+    """
+    return await discover_connector_gateway("gemini", client=client)

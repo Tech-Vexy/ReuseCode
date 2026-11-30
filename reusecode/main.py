@@ -197,12 +197,45 @@ async def _run_sprite_agent(
     message: str, message_history: str = "", workspace_ref: dict | None = None
 ) -> dict:
     """Run one Gemini coding-agent turn inside the configured Sprite."""
+    from .connectors.gateway import discover_connector_gateway
     from .sprites import SpritesError
 
     settings = Settings.from_env()
-    gemini_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-    if not gemini_key:
-        raise SpritesError("Gemini is not configured. Add GOOGLE_API_KEY as a Fly Machine secret.")
+
+    # Resolve the model gateway.
+    #
+    # Preferred path — Gemini Sprites Connector:
+    #   The Connector stores the Google API key in the Sprites control plane.
+    #   The gateway URL is auto-discovered from /v1/gateway/list when running
+    #   inside a Sprite, or read from REUSECODE_GEMINI_GATEWAY_URL.
+    #   The key never enters the Machine or the Sprite.
+    #
+    # Fallback path — direct GOOGLE_API_KEY:
+    #   Used for local development or when the Connector is not configured.
+    #   The key is forwarded into the Sprite only for the duration of this exec.
+    gemini_gateway_url = settings.gemini_gateway_url or await discover_connector_gateway("gemini")
+
+    if gemini_gateway_url:
+        # Connector path: pass the gateway URL; the Sprite uses it as the
+        # Google AI base URL so all Gemini calls go through the Connector.
+        model_env = {
+            "REUSECODE_GEMINI_GATEWAY_URL": gemini_gateway_url,
+            "REUSECODE_MODEL": settings.agent_model or settings.model_name,
+        }
+    else:
+        # Direct path: forward the key into the Sprite for this exec only.
+        gemini_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        if not gemini_key:
+            raise SpritesError(
+                "No Gemini model gateway configured. Either add the Gemini "
+                "Sprites Connector in the Sprites dashboard (category: "
+                "AI Inference → Gemini), or set GOOGLE_API_KEY as a Fly "
+                "Machine secret for local development."
+            )
+        model_env = {
+            "GOOGLE_API_KEY": gemini_key,
+            "REUSECODE_MODEL": settings.agent_model or settings.model_name,
+        }
 
     client = _sprites_client()
     try:
@@ -227,8 +260,7 @@ async def _run_sprite_agent(
             settings.sprite_name,
             ["bash", "-c", script],
             env={
-                "GOOGLE_API_KEY": gemini_key,
-                "REUSECODE_MODEL": settings.agent_model or settings.model_name,
+                **model_env,
                 "REUSECODE_CHAT_REQUEST": json.dumps(
                     {
                         "message": message,
@@ -254,7 +286,13 @@ async def _run_sprite_agent(
 
 
 def _cmd_agent_chat(_args: argparse.Namespace) -> int:
-    """Run a Gemini-powered, multi-turn coding-agent session inside a Sprite."""
+    """Run a Gemini coding-agent session inside a Sprite.
+
+    Two model paths (resolved by the controller before exec):
+    - Gemini Connector: REUSECODE_GEMINI_GATEWAY_URL is set. The gateway is
+      used as the Google AI base URL; no API key needed inside the Sprite.
+    - Direct: GOOGLE_API_KEY forwarded from the Machine secret.
+    """
     from .agent import ReuseCodeAgent, build_agent
     from .sprites import SpritesError
 
@@ -262,8 +300,24 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
     message = str(request.get("message", "")).strip()
     if not message:
         raise SpritesError("chat message is required")
-    if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
-        raise SpritesError("GOOGLE_API_KEY is required for the Gemini coding agent")
+
+    gemini_gateway_url = os.environ.get("REUSECODE_GEMINI_GATEWAY_URL", "").strip()
+    google_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+
+    if not gemini_gateway_url and not google_key:
+        raise SpritesError(
+            "No Gemini model gateway configured. Set REUSECODE_GEMINI_GATEWAY_URL "
+            "(Gemini Sprites Connector) or GOOGLE_API_KEY."
+        )
+
+    if gemini_gateway_url:
+        # Point the google-genai SDK at the Sprites Connector gateway instead
+        # of generativelanguage.googleapis.com.  The gateway injects the real
+        # Google API key; the Sprite itself holds no credential.
+        os.environ["GOOGLE_API_BASE"] = gemini_gateway_url
+        # google-genai also reads GOOGLE_GENAI_USE_VERTEXAI; set a dummy key
+        # so the SDK initialises without raising "API key required".
+        os.environ.setdefault("GOOGLE_API_KEY", "sprites-connector")
 
     async def _run() -> dict:
         from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -272,8 +326,6 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
         try:
             history_json = request.get("message_history", "")
             history = ModelMessagesTypeAdapter.validate_json(history_json) if history_json else None
-            # When a workspace_ref is supplied, pass it so the harness agent
-            # reattaches to the existing Sprite instead of creating a new one.
             workspace_ref_data = request.get("workspace_ref")
             workspace_kwarg: dict = {}
             if workspace_ref_data and isinstance(workspace_ref_data, dict):
@@ -282,7 +334,7 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
 
                     workspace_kwarg["workspace"] = WorkspaceRef(**workspace_ref_data)
                 except Exception:
-                    pass  # Ignore malformed refs; fall through to a fresh Sprite.
+                    pass
             agent = build_agent()
             result = await agent.run(message, deps=deps, message_history=history, **workspace_kwarg)
             tool_calls: list[str] = []
@@ -292,8 +344,6 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                         name = getattr(part, "tool_name", "")
                         if name and name not in tool_calls:
                             tool_calls.append(name)
-            # Expose the workspace ref so the next turn can reuse the same
-            # Sprite without carrying the full message history.
             workspace_ref = getattr(getattr(result, "workspace", None), "ref", None)
             response: dict = {
                 "response": str(result.output),

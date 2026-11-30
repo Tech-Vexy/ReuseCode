@@ -3,20 +3,30 @@
 # Deploy:
 #   fly deploy
 #
-# ── Secrets (injected as env vars by Fly; never go in this file) ─────────────
-# Set once with `fly secrets set`, then Fly injects them automatically at
-# runtime. They are never stored in fly.toml or the Docker image.
+# ── Required secret ───────────────────────────────────────────────────────────
+# Set once; Fly injects it as an env var into every Machine restart.
 #
-#   fly secrets set \
-#     GOOGLE_API_KEY="<gemini-api-key>" \
-#     SPRITE_TOKEN="<sprites-api-token>"
+#   fly secrets set SPRITE_TOKEN="<sprites-api-token>"
 #
-#   GOOGLE_API_KEY   — Gemini API credential (forwarded to the Sprite for agent turns)
-#   SPRITE_TOKEN     — Sprites control-plane token (controller → Sprites API)
+#   SPRITE_TOKEN — Sprites control-plane token (Machine → Sprites API).
+#                  Create one at https://sprites.dev/account
 #
-# ── Plain config (non-sensitive defaults; override with `fly secrets set`) ───
-# Variables in [env] are visible in `fly config show` and in the image
-# environment. Do not put credentials here.
+# ── Google API key: Connector (preferred) vs Machine secret (fallback) ────────
+#
+# Preferred path — Gemini Sprites Connector (key never enters Machine or Sprite)
+#   1. Open: https://fly.io/dashboard/<org>/sprites/connectors/new
+#            category: AI Inference  →  type: Gemini  →  paste your Google key
+#   2. Grant access to the "reusecode" Sprite in the connector's access policy
+#   3. Done — the gateway URL is auto-discovered from /v1/gateway/list inside
+#      the Sprite. No GOOGLE_API_KEY secret needed.
+#
+# Fallback path — direct Machine secret (local dev or Connector not configured)
+#   fly secrets set GOOGLE_API_KEY="<google-api-key>"
+#   The Machine reads the key and forwards it into the Sprite per exec call.
+#
+# ── Plain config (non-sensitive defaults) ─────────────────────────────────────
+# Variables in [env] are visible in `fly config show`. Never put secrets here.
+# A `fly secrets set` for the same key name overrides these at runtime.
 
 app = "reusecode"
 primary_region = "iad"
@@ -29,15 +39,12 @@ primary_region = "iad"
   REUSECODE_ROOT = "/work"
 
   # Default Pydantic AI model identifier.
-  # Override without redeploying: fly secrets set REUSECODE_MODEL="google:gemini-2.0-flash"
-  # Note: a secret with the same name overrides this [env] value at runtime.
-  REUSECODE_MODEL = "google:gemini-3.8-flash"
+  REUSECODE_MODEL = "google:gemini-2.0-flash"
 
   # Sprite name that the controller provisions and targets.
   REUSECODE_SPRITE_NAME = "reusecode"
 
   # Working directory inside the Sprite for the harness-backed agent.
-  # Sprites run as the non-root `sprite` user whose home is /home/sprite.
   REUSECODE_HARNESS_WORKING_DIR = "/home/sprite/reusecode"
 
   # Remote directory the controller pushes the source tree into.
@@ -46,7 +53,6 @@ primary_region = "iad"
 [http_service]
   internal_port        = 8080
   force_https          = true
-  # Suspend rather than stop — memory-preserving, faster wakeup.
   auto_stop_machines   = "suspend"
   auto_start_machines  = true
   min_machines_running = 0
@@ -59,6 +65,5 @@ primary_region = "iad"
     path         = "/healthz"
 
 [[vm]]
-  # Controller is lightweight; heavy work (cloning, tests) runs in the Sprite.
   size   = "shared-cpu-1x"
   memory = "512mb"
