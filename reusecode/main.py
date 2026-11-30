@@ -433,9 +433,16 @@ def _cmd_web(args: argparse.Namespace) -> int:
         try:
             import uvicorn  # noqa: F401
 
-            from .agent import build_agent
+            from .agent import build_agent, build_sprite_agent
 
-            agent = build_agent()
+            settings = _settings()
+            if settings.sprite_token:
+                # Harness path: the agent runs here (the controller) while
+                # Coder's shell/file tools run in a Fly.io Sprite supplied by
+                # SpritesSandbox (see pydantic-ai harness docs).
+                agent = build_sprite_agent(settings=settings)
+            else:
+                agent = build_agent(settings=settings)
             app = agent.to_web()
         except Exception as exc:  # pragma: no cover - depends on optional deps
             if engine == "pydantic-ai":
@@ -596,6 +603,28 @@ def _cmd_sprite_run(args: argparse.Namespace) -> int:
     return asyncio.run(_run())
 
 
+def _cmd_sprite_destroy(args: argparse.Namespace) -> int:
+    """Delete the Sprite so it stops billing.
+
+    Sprites have no lifetime limit: an idle Sprite sleeps but keeps its files
+    and packages, and is billed for storage until it is deleted. Deleting is
+    safe to re-run - destroying a Sprite that does not exist is a no-op.
+    """
+    settings = _settings()
+    client = _sprites_client()
+    name = args.name or settings.sprite_name
+
+    async def _destroy():
+        try:
+            await client.delete_sprite(name)
+        finally:
+            await client.aclose()
+
+    asyncio.run(_destroy())
+    print(f"[sprite] destroyed {name}")
+    return 0
+
+
 def _settings():
     from .config import Settings
 
@@ -717,6 +746,10 @@ def build_parser() -> argparse.ArgumentParser:
     push.add_argument("--path", default=None, help="local directory to push (default: repo root)")
     push.add_argument("--remote", default=None, help="remote dir (default: /work/reusecode)")
     push.set_defaults(func=_cmd_sprite_push)
+
+    destroy = sprite_sub.add_parser("destroy", help="delete the Sprite (stops billing; safe to re-run)")
+    destroy.add_argument("--name", default=None, help="sprite name (default: REUSECODE_SPRITE_NAME or 'reusecode')")
+    destroy.set_defaults(func=_cmd_sprite_destroy)
 
     execp = sprite_sub.add_parser("exec", help="run a command inside the Sprite")
     execp.add_argument("command", nargs=argparse.REMAINDER, help="command and args, e.g. -- ls -la /work")

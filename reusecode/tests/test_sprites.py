@@ -132,6 +132,21 @@ async def test_api_error_raises():
     await client.aclose()
 
 
+async def test_delete_sprite_issues_delete_and_tolerates_missing():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        # Destroying a Sprite that does not exist should not raise (doc: "delete
+        # whatever it names, quietly if the Sprite is gone").
+        return httpx.Response(404, json={"error": "not found"})
+
+    client = _client(handler)
+    await client.delete_sprite("reusecode")
+    assert calls == [("DELETE", "/v1/sprites/reusecode")]
+    await client.aclose()
+
+
 # ---------------------------------------------------------------------------
 # exec
 # ---------------------------------------------------------------------------

@@ -182,6 +182,12 @@ class Settings(BaseModel):
     sprite_remote_dir: str = Field(
         default_factory=lambda: os.environ.get("REUSECODE_SPRITE_REMOTE_DIR", "/work/reusecode")
     )
+    # Working directory for the harness-backed agent (SpritesSandbox + Coder).
+    # Sprites run commands as the non-root ``sprite`` user, whose home is
+    # ``/home/sprite``, so it defaults there rather than to ``/work``.
+    harness_working_dir: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_HARNESS_WORKING_DIR", "/home/sprite/reusecode")
+    )
 
     # --- Pinecone vector memory (optional Sprites Connector) -----------------
     # Base URL of the Sprites Pinecone Connector gateway. When unset, discovery

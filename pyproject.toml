@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 agent = [
     "pydantic-ai>=1.0",
+    "pydantic-ai-harness[coder,sprites]>=0.77",
     "google-genai>=1.0",
 ]
 dev = [

@@ -44,7 +44,15 @@ from .schemas import (
 )
 from .vectors import VectorError, build_vector_backend, cosine_similarity
 
-__all__ = ["ReuseCodeAgent", "build_agent", "AGENT_INSTRUCTIONS", "parse_pytest_counts", "ProgressFn"]
+__all__ = [
+    "ReuseCodeAgent",
+    "build_agent",
+    "build_harness_capabilities",
+    "build_sprite_agent",
+    "AGENT_INSTRUCTIONS",
+    "parse_pytest_counts",
+    "ProgressFn",
+]
 
 #: Callback receiving ``(stage, message)`` progress events during a run.
 ProgressFn = Callable[[str, str], None]
@@ -739,12 +747,19 @@ def _default_agent_model(settings: Settings) -> str:
     return (settings.agent_model or "").strip() or settings.model_name
 
 
-def build_agent(model: str | None = None) -> Any:
+def build_agent(
+    model: str | None = None,
+    *,
+    settings: Settings | None = None,
+    capabilities: list[Any] | None = None,
+) -> Any:
     """Build the Pydantic AI agent around :class:`ReuseCodeAgent`'s tools.
 
-    Returns ``Any`` because ``pydantic-ai`` is an optional dependency: the caller
-    handles an ``ImportError``-turned-``RuntimeError`` below, so the concrete
-    ``Agent`` type is intentionally not imported here.
+    ``capabilities`` is forwarded to ``Agent`` so callers can compose Pydantic
+    AI Harness capabilities (see :func:`build_sprite_agent`). Returns ``Any``
+    because ``pydantic-ai`` is an optional dependency: the caller handles an
+    ``ImportError``-turned-``RuntimeError`` below, so the concrete ``Agent``
+    type is intentionally not imported here.
     """
     try:
         from pydantic_ai import Agent, RunContext
@@ -761,11 +776,12 @@ def build_agent(model: str | None = None) -> Any:
     # module scope) keeps ``pydantic-ai`` an optional dependency.
     globals().setdefault("RunContext", RunContext)
 
-    settings = Settings.from_env()
+    settings = settings or Settings.from_env()
     agent = Agent(
         model if model is not None else _default_agent_model(settings),
         deps_type=ReuseCodeAgent,
         instructions=AGENT_INSTRUCTIONS,
+        capabilities=capabilities,
     )
 
     @agent.tool
@@ -844,3 +860,81 @@ def build_agent(model: str | None = None) -> Any:
         return _pack({"plan_path": str(ctx.deps.generate_report(plan))})
 
     return agent
+
+
+def build_harness_capabilities(
+    settings: Settings | None = None,
+    *,
+    working_dir: str | None = None,
+    authority: str = "none",
+    cleanup_seconds: float = 30.0,
+) -> list[Any]:
+    """Compose the Pydantic AI Harness capabilities ReuseCode runs with.
+
+    Follows the Sprites sandbox docs
+
+    * ``SpritesSandbox`` supplies a persistent Fly.io Sprite as the run's
+      workspace, so every shell/file tool executes in the Sprite through
+      ``ctx.workspace`` rather than on this machine. It needs ``SPRITE_TOKEN``.
+    * ``Coder`` contributes the shell and file tools that operate on that
+      workspace. ``repo_context=False`` defers creating the Sprite until the
+      first tool call instead of eagerly loading repository instructions.
+    * A ``Hooks`` capability deletes the Sprite when a run fails: a failed run
+      returns no result, so the Sprite would otherwise keep billing until it is
+      deleted (docs: "delete its Sprite in an ``on_run_error`` hook").
+
+    ``authority`` defaults to ``'none'`` because ReuseCode's workspace holds
+    cloned third-party repositories, whose text must not be treated as
+    instructions from the operator.
+    """
+    try:
+        from pydantic_ai.capabilities import Hooks
+        from pydantic_ai_harness.coder import Coder
+        from pydantic_ai_harness.sprites_sandbox import SpritesSandbox
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise RuntimeError(
+            "pydantic-ai-harness is required for the Sprite-backed agent. Install it with "
+            "`uv pip install 'pydantic-ai-harness[coder,sprites]'` "
+            "(or `pip install 'reusecode[agent]'`)."
+        ) from exc
+
+    resolved = settings or Settings.from_env()
+    sandbox = SpritesSandbox(
+        working_dir=working_dir or resolved.harness_working_dir,
+        authority=authority,  # type: ignore[arg-type]
+    )
+    hooks = Hooks()
+
+    @hooks.on.run_error
+    async def _destroy_sprite_on_error(ctx: Any, *, error: BaseException) -> Any:
+        import anyio
+
+        ref = getattr(getattr(ctx, "workspace", None), "ref", None)
+        if ref is not None:
+            # Shielded so a deadline around the run can't cut the delete short.
+            with anyio.move_on_after(cleanup_seconds, shield=True):
+                await SpritesSandbox().destroy(ref)
+        raise error
+
+    return [sandbox, Coder(repo_context=False), hooks]
+
+
+def build_sprite_agent(
+    model: str | None = None,
+    *,
+    settings: Settings | None = None,
+    working_dir: str | None = None,
+    authority: str = "none",
+) -> Any:
+    """A conversational agent whose coding tools run in a Fly.io Sprite.
+
+    The model, the ReuseCode research tools and the connector run on this
+    machine; ``Coder``'s shell and file tools run in a persistent Sprite
+    supplied by ``SpritesSandbox``. Requires ``SPRITE_TOKEN`` in the
+    environment. Delete the Sprite with ``SpritesSandbox().destroy(ref)`` when
+    you are done, or rely on the ``on_run_error`` hook after a failed run.
+    """
+    capabilities = build_harness_capabilities(
+        settings, working_dir=working_dir, authority=authority
+    )
+    return build_agent(model, settings=settings, capabilities=capabilities)
