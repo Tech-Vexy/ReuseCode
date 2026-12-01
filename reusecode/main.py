@@ -13,11 +13,14 @@ import asyncio
 import hmac
 import json
 import os
+import re
 import shlex
 import sys
+import threading
 from pathlib import Path
 
 from .agent import ReuseCodeAgent
+from .chat_page import CHAT_PAGE as _CHAT_PAGE
 from .config import Settings, WorkspacePaths
 from .schemas import RunReport
 
@@ -157,25 +160,28 @@ async def _run_sprite_pipeline(idea: str, *, implement: bool) -> RunReport:
     remote = settings.sprite_remote_dir
     try:
         await client.ensure_sprite(name)
-        pushed = await client.push_directory(name, _project_root(), remote)
+        pushed = await _push_source(client, name, remote)
         if not pushed.ok:
             raise SpritesError(f"could not sync ReuseCode to Sprite {name}: {pushed.stderr or pushed.raw}")
 
-        install_and_run = (
-            f"cd -- {shlex.quote(remote)} && "
-            "if ! command -v uv >/dev/null 2>&1; then "
-            "pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
-            'export PATH="$HOME/.local/bin:$PATH" && '
-            "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
-            "uv pip install --python .venv/bin/python -q -e '.[agent,dev]' && "
-            '.venv/bin/reusecode run "$REUSECODE_IDEA" --json'
+        checkpoint_id: str | None = None
+        if implement and settings.sprite_checkpoint:
+            try:
+                checkpoint_id = await client.create_checkpoint(
+                    name, f"pre-implement: {idea[:60]}"
+                )
+            except SpritesError:
+                checkpoint_id = None
+
+        script = (
+            _sprite_bootstrap(remote)
+            + '.venv/bin/reusecode run "$REUSECODE_IDEA" --json'
         )
-        argv = ["bash", "-c", install_and_run]
         if not implement:
-            argv[-1] += " --no-implement"
+            script += " --no-implement"
         result = await client.exec(
             name,
-            argv,
+            ["bash", "-c", script],
             env={
                 "REUSECODE_IDEA": idea,
                 "REUSECODE_ROOT": "/work",
@@ -185,7 +191,13 @@ async def _run_sprite_pipeline(idea: str, *, implement: bool) -> RunReport:
         )
         if not result.ok:
             reason = "Sprite run timed out" if result.timed_out else (result.stderr or result.stdout)
-            raise SpritesError(f"ReuseCode failed inside Sprite {name}: {reason[-1200:]}")
+            hint = (
+                f" Snapshot before this run: {checkpoint_id}; "
+                f"rewind with `reusecode sprite checkpoint restore {checkpoint_id} --yes`."
+                if checkpoint_id
+                else ""
+            )
+            raise SpritesError(f"ReuseCode failed inside Sprite {name}: {reason[-1200:]}{hint}")
         try:
             return RunReport.model_validate_json(result.stdout)
         except Exception as exc:
@@ -194,19 +206,125 @@ async def _run_sprite_pipeline(idea: str, *, implement: bool) -> RunReport:
         await client.aclose()
 
 
-async def _run_sprite_agent(message: str, message_history: str = "") -> dict:
-    """Run one Gemini coding-agent turn inside the configured Sprite."""
+def _llm_api_key() -> str | None:
+    """API key for the configured OpenAI-compatible model endpoint."""
+    return (
+        os.environ.get("REUSECODE_LLM_API_KEY")
+        or os.environ.get("NVIDIA_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or None
+    )
+
+
+def _llm_env(settings: Settings) -> dict[str, str]:
+    """Environment forwarded to the Sprite so its agent uses the same LLM endpoint."""
+    env = {
+        "REUSECODE_LLM_BASE_URL": settings.llm_base_url,
+        "REUSECODE_MODEL": settings.agent_model or settings.model_name,
+    }
+    key = settings.llm_api_key or _llm_api_key()
+    if not key and os.environ.get("REUSECODE_LLM_BASE_URL"):
+        # Connector mode: REUSECODE_LLM_BASE_URL points at a Sprites connector
+        # gateway that attaches the credential in flight, so a placeholder
+        # satisfies the OpenAI client's auth requirement.
+        key = "sprites-connector"
+    if key:
+        env["REUSECODE_LLM_API_KEY"] = key
+        env["NVIDIA_API_KEY"] = key
+        env["OPENAI_API_KEY"] = key
+    return env
+
+
+def _llm_configured() -> bool:
+    """True when a model key exists or a connector gateway URL is configured."""
+    return bool(_llm_api_key() or os.environ.get("REUSECODE_LLM_BASE_URL"))
+
+
+def _sprite_bootstrap(remote: str) -> str:
+    """Bash prologue that installs the Sprite venv only when deps changed.
+
+    The Sprite filesystem persists, so ``.venv`` survives between turns. A
+    sha256 stamp of ``pyproject.toml`` decides whether ``uv pip install`` can
+    be skipped entirely - this turns a multi-minute setup into a no-op.
+    """
+    return (
+        f"cd -- {shlex.quote(remote)} || exit 1\n"
+        '_stamp=".reusecode-deps.sha256"\n'
+        "_cur=$(sha256sum pyproject.toml 2>/dev/null | awk '{print $1}')\n"
+        'if [ ! -x .venv/bin/python ] || [ "$(cat "$_stamp" 2>/dev/null)" != "$_cur" ]; then\n'
+        "  if ! command -v uv >/dev/null 2>&1; then "
+        "pip install --user -q uv || python3 -m pip install --user -q uv; fi\n"
+        '  export PATH="$HOME/.local/bin:$PATH"\n'
+        "  uv venv --python python3 .venv >/dev/null 2>&1 || true\n"
+        '  uv pip install --python .venv/bin/python -q -e ".[agent,dev]"\n'
+        '  echo "$_cur" > "$_stamp"\n'
+        "fi\n"
+    )
+
+
+async def _push_source(client, name: str, remote: str):
+    """Push the source tree only when its content fingerprint changed.
+
+    A marker file inside the Sprite records the last pushed fingerprint, so
+    repeat chat turns skip the tar+upload entirely. The marker lives on the
+    Sprite disk, so a recreated Sprite correctly triggers a fresh push.
+    """
+    from .sprites import ExecResult, SpritesError, archive_fingerprint
+
+    fingerprint = archive_fingerprint(_project_root())
+    marker = f"{remote.rstrip('/')}/.reusecode-source.sha256"
+    try:
+        existing = (await client.read_file(name, marker)).decode("utf-8", "replace").strip()
+    except SpritesError:
+        existing = ""
+    if existing == fingerprint:
+        return ExecResult(argv=[], returncode=0, stdout="source unchanged", raw="unchanged")
+    result = await client.push_directory(name, _project_root(), remote)
+    if result.ok:
+        try:
+            await client.write_file(name, marker, fingerprint.encode("utf-8"))
+        except SpritesError:
+            pass
+    return result
+
+
+def _session_slug(session_id: str) -> str:
+    """Sanitize a client session id into a safe workspace directory name."""
+    slug = re.sub(r"[^A-Za-z0-9_-]", "", session_id or "")[:64]
+    return slug or "default"
+
+
+_CHAT_LOCKS: dict[str, threading.Lock] = {}
+_CHAT_LOCKS_GUARD = threading.Lock()
+
+
+def _chat_lock(session_id: str) -> threading.Lock:
+    """One in-flight agent turn per chat session (workspaces are per-session)."""
+    with _CHAT_LOCKS_GUARD:
+        lock = _CHAT_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _CHAT_LOCKS[session_id] = lock
+        return lock
+
+
+async def _run_sprite_agent(message: str, message_history: str = "", session_id: str = "") -> dict:
+    """Run one LLM coding-agent turn inside the configured Sprite."""
     from .sprites import SpritesError
 
     settings = Settings.from_env()
-    gemini_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-    if not gemini_key:
-        raise SpritesError("Gemini is not configured. Add GOOGLE_API_KEY as a Fly Machine secret.")
+    if not _llm_configured():
+        raise SpritesError(
+            "No model access configured. Add NVIDIA_API_KEY (or OPENAI_API_KEY / "
+            "REUSECODE_LLM_API_KEY) as a Fly Machine secret, or set "
+            "REUSECODE_LLM_BASE_URL to a Sprites connector gateway URL."
+        )
 
+    slug = _session_slug(session_id)
     client = _sprites_client()
     try:
         await client.ensure_sprite(settings.sprite_name)
-        pushed = await client.push_directory(settings.sprite_name, _project_root(), settings.sprite_remote_dir)
+        pushed = await _push_source(client, settings.sprite_name, settings.sprite_remote_dir)
         if not pushed.ok:
             raise SpritesError(
                 f"could not sync ReuseCode to Sprite {settings.sprite_name}: {pushed.stderr or pushed.raw}"
@@ -214,31 +332,30 @@ async def _run_sprite_agent(message: str, message_history: str = "") -> dict:
 
         remote = settings.sprite_remote_dir
         script = (
-            f"cd -- {shlex.quote(remote)} && "
-            "if ! command -v uv >/dev/null 2>&1; then "
-            "pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
-            'export PATH="$HOME/.local/bin:$PATH" && '
-            "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
-            "uv pip install --python .venv/bin/python -q -e '.[agent,dev]' && "
-            ".venv/bin/reusecode agent-chat"
+            _sprite_bootstrap(remote)
+            + ".venv/bin/reusecode agent-chat"
         )
         result = await client.exec(
             settings.sprite_name,
             ["bash", "-c", script],
             env={
-                "GOOGLE_API_KEY": gemini_key,
-                "REUSECODE_MODEL": settings.agent_model or settings.model_name,
+                **_llm_env(settings),
                 "REUSECODE_CHAT_REQUEST": json.dumps(
-                    {"message": message, "message_history": message_history}, separators=(",", ":")
+                    {
+                        "message": message,
+                        "message_history": message_history,
+                        "session_id": slug,
+                    },
+                    separators=(",", ":"),
                 ),
-                "REUSECODE_ROOT": "/work",
+                "REUSECODE_ROOT": f"/work/chats/{slug}",
                 "REUSECODE_OFFLINE": "0",
             },
             timeout=1800,
         )
         if not result.ok:
             reason = "Sprite agent timed out" if result.timed_out else (result.stderr or result.stdout)
-            raise SpritesError(f"Gemini agent failed inside Sprite {settings.sprite_name}: {reason[-2000:]}")
+            raise SpritesError(f"Coding agent failed inside Sprite {settings.sprite_name}: {reason[-2000:]}")
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError as exc:
@@ -247,8 +364,123 @@ async def _run_sprite_agent(message: str, message_history: str = "") -> dict:
         await client.aclose()
 
 
+def _trim_history_json(raw: str, max_messages: int, max_chars: int) -> str:
+    """Drop oldest request/response pairs until history fits the budgets.
+
+    Pydantic-ai histories alternate ``request``/``response`` messages, so pairs
+    are removed together to keep tool-call/return bookkeeping valid. Returns
+    the original string untouched when it is not a JSON list or already fits.
+    """
+    try:
+        messages = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return raw
+    if not isinstance(messages, list) or not messages:
+        return raw
+
+    def _size(msg: object) -> int:
+        return len(json.dumps(msg, default=str))
+
+    total = sum(_size(m) for m in messages)
+    if len(messages) <= max_messages and total <= max_chars:
+        return raw
+    while len(messages) > 1 and (len(messages) > max_messages or total > max_chars):
+        head = messages[0] if isinstance(messages[0], dict) else {}
+        nxt = messages[1] if len(messages) > 1 and isinstance(messages[1], dict) else {}
+        drop = 1
+        if head.get("kind") == "request" and nxt.get("kind") == "response":
+            drop = 2
+        for _ in range(drop):
+            if messages:
+                total -= _size(messages.pop(0))
+    return json.dumps(messages, default=str)
+
+
+def _session_index_path() -> Path:
+    """Shared session index inside the Sprite's chats directory."""
+    root = Path(os.environ.get("REUSECODE_ROOT") or "/work")
+    return root.parent / "_index.jsonl"
+
+
+def _update_session_index(session_id: str, title: str) -> None:
+    """Upsert {id,title,updated} into the shared JSONL session index."""
+    try:
+        from datetime import datetime, timezone
+
+        path = _session_index_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries: dict[str, dict] = {}
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    entry = json.loads(line)
+                    if isinstance(entry, dict) and entry.get("id"):
+                        entries[entry["id"]] = entry
+                except json.JSONDecodeError:
+                    continue
+        existing = entries.get(session_id) or {}
+        entries[session_id] = {
+            "id": session_id,
+            "title": existing.get("title") or title or session_id,
+            "updated": datetime.now(timezone.utc).isoformat(),
+        }
+        path.write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries.values()),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass  # the index is a convenience; never break a chat turn for it
+
+
+_SPRITE_CHATS_INDEX = "/work/chats/_index.jsonl"
+
+
+async def _list_sprite_sessions() -> list[dict]:
+    """List chat sessions stored inside the Sprite (survives browser state)."""
+    settings = Settings.from_env()
+    client = _sprites_client()
+    try:
+        await client.ensure_sprite(settings.sprite_name)
+        result = await client.exec(
+            settings.sprite_name, ["cat", _SPRITE_CHATS_INDEX], timeout=90
+        )
+        sessions: list[dict] = []
+        for line in result.stdout.splitlines():
+            try:
+                entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get("id"):
+                    sessions.append(entry)
+            except json.JSONDecodeError:
+                continue
+        sessions.sort(key=lambda e: e.get("updated", ""), reverse=True)
+        return sessions
+    finally:
+        await client.aclose()
+
+
+async def _warm_sprite() -> dict:
+    """Wake the Sprite and verify exec works; called by the UI on page load."""
+    from .sprites import SpritesError
+
+    settings = Settings.from_env()
+    client = _sprites_client()
+    try:
+        info = await client.ensure_sprite(settings.sprite_name)
+        result = await client.exec(settings.sprite_name, ["true"], timeout=90)
+        return {
+            "ok": result.ok,
+            "sprite": info.name,
+            "status": info.status,
+            "url": info.url or "",
+        }
+    except SpritesError:
+        raise
+    finally:
+        await client.aclose()
+
+
 def _cmd_agent_chat(_args: argparse.Namespace) -> int:
-    """Run a Gemini-powered, multi-turn coding-agent session inside a Sprite."""
+    """Run one LLM coding-agent turn inside a Sprite."""
     from .agent import ReuseCodeAgent, build_agent
     from .sprites import SpritesError
 
@@ -256,18 +488,43 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
     message = str(request.get("message", "")).strip()
     if not message:
         raise SpritesError("chat message is required")
-    if not (os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
-        raise SpritesError("GOOGLE_API_KEY is required for the Gemini coding agent")
+    if not _llm_configured():
+        raise SpritesError(
+            "REUSECODE_LLM_API_KEY (or NVIDIA_API_KEY / OPENAI_API_KEY), or "
+            "REUSECODE_LLM_BASE_URL for a connector gateway, is required"
+        )
+
+    session_id = _session_slug(str(request.get("session_id") or ""))
 
     async def _run() -> dict:
         from pydantic_ai.messages import ModelMessagesTypeAdapter
+        from pydantic_ai.usage import UsageLimits
 
-        deps = ReuseCodeAgent()
+        settings = Settings.from_env()
+        deps = ReuseCodeAgent(settings)
         try:
-            history_json = request.get("message_history", "")
-            history = ModelMessagesTypeAdapter.validate_json(history_json) if history_json else None
+            # History precedence: explicit client history wins; otherwise fall
+            # back to the session's stored history inside the Sprite so chats
+            # survive a cleared browser.
+            history_raw = str(request.get("message_history") or "")
+            if not history_raw:
+                history_raw = deps.store.load_message_history(session_id) or ""
+            history_raw = _trim_history_json(
+                history_raw, settings.history_max_messages, settings.history_max_chars
+            )
+            history = (
+                ModelMessagesTypeAdapter.validate_json(history_raw)
+                if history_raw and history_raw != "[]"
+                else None
+            )
             agent = build_agent()
-            result = await agent.run(message, deps=deps, message_history=history)
+            limits = UsageLimits(
+                request_limit=settings.agent_request_limit or None,
+                tool_calls_limit=settings.agent_tool_call_limit or None,
+            )
+            result = await agent.run(
+                message, deps=deps, message_history=history, usage_limits=limits
+            )
             tool_calls: list[str] = []
             for model_message in result.new_messages():
                 for part in model_message.parts:
@@ -275,8 +532,22 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                         name = getattr(part, "tool_name", "")
                         if name and name not in tool_calls:
                             tool_calls.append(name)
+            response = str(result.output)
+            try:
+                deps.store.save_chat_turn(session_id, "user", message)
+                deps.store.save_chat_turn(session_id, "assistant", response)
+                full_history = result.all_messages_json().decode("utf-8")
+                deps.store.save_message_history(
+                    session_id,
+                    _trim_history_json(
+                        full_history, settings.history_max_messages, settings.history_max_chars
+                    ),
+                )
+                _update_session_index(session_id, message[:48])
+            except Exception:
+                pass  # transcript persistence must never break a chat turn
             return {
-                "response": str(result.output),
+                "response": response,
                 "message_history": result.all_messages_json().decode("utf-8"),
                 "tool_calls": tool_calls,
             }
@@ -285,6 +556,171 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
 
     print(json.dumps(asyncio.run(_run())))
     return 0
+
+
+def _cmd_code_agent(args: argparse.Namespace) -> int:
+    """Run the pydantic-ai-harness coding agent against a Fly.io Sprite.
+
+    Unlike ``agent-chat`` (which execs ``reusecode`` inside the Sprite), this
+    agent runs on the controller: ``SpritesSandbox`` gives it a persistent
+    Sprite workspace and ``Coder`` supplies file/shell tools natively.
+    """
+    from .code_agent import (
+        DEFAULT_WORKING_DIR,
+        DeployState,
+        build_coding_agent,
+        harness_available,
+        history_from_json,
+        history_to_json,
+        load_deploy_state,
+        load_workspace_ref,
+        run_code_agent_turn,
+        save_deploy_state,
+        save_workspace_ref,
+        sprite_info_for_ref,
+        workspace_ref_of,
+    )
+    from .config import WorkspacePaths
+    from .memory.store import MemoryStore
+
+    if not harness_available():
+        print(
+            "[code-agent] pydantic-ai-harness is not installed. "
+            "Install it with `pip install 'pydantic-ai-harness[sprites,coder]'`.",
+            file=sys.stderr,
+        )
+        return 2
+    if not _llm_configured():
+        print(
+            "[code-agent] REUSECODE_LLM_API_KEY (or NVIDIA_API_KEY / OPENAI_API_KEY) "
+            "is required",
+            file=sys.stderr,
+        )
+        return 2
+
+    settings = _settings()
+    paths = WorkspacePaths()
+    store = MemoryStore(paths)
+    session_id = "code-agent"
+
+    agent = build_coding_agent(
+        settings,
+        working_dir=args.working_dir or DEFAULT_WORKING_DIR,
+        sprite_id=args.sprite,
+        sub_agents=not args.no_sub_agents,
+    )
+    workspace_ref = load_workspace_ref(paths)
+    deploy_state = load_deploy_state(paths)
+    history_raw = store.load_message_history(session_id) or ""
+    history = history_from_json(history_raw)
+
+    async def _turn(message: str):
+        nonlocal workspace_ref, history
+        from pydantic_ai.usage import UsageLimits
+
+        limits = UsageLimits(
+            request_limit=settings.agent_request_limit or None,
+            tool_calls_limit=settings.agent_tool_call_limit or None,
+        )
+        result = await run_code_agent_turn(
+            agent,
+            message,
+            message_history=history or None,
+            workspace_ref=workspace_ref,
+            usage_limits=limits,
+            deps=deploy_state,
+        )
+        history = list(result.all_messages())
+        new_ref = workspace_ref_of(result)
+        if new_ref is not None:
+            workspace_ref = new_ref
+        return result
+
+    def _persist(message: str, response: str) -> None:
+        try:
+            save_workspace_ref(paths, workspace_ref)
+            save_deploy_state(paths, deploy_state)
+            store.save_chat_turn(session_id, "user", message)
+            store.save_chat_turn(session_id, "assistant", response)
+            store.save_message_history(session_id, history_to_json(history))
+        except Exception:
+            pass  # persistence must never break an agent turn
+
+    async def _report_sprite() -> None:
+        """Print the workspace Sprite's auto-waking URL; optionally make it public."""
+        info = await sprite_info_for_ref(workspace_ref)
+        if not info:
+            return
+        url = info.get("url") or ""
+        if args.public_url and info.get("name"):
+            try:
+                from .sprites import build_sprites_client
+
+                client = build_sprites_client(settings)
+                try:
+                    await client.set_url_auth(info["name"], "public")
+                finally:
+                    await client.aclose()
+                print(f"[sprite] URL auth set to public")
+            except Exception as exc:
+                print(f"[sprite] could not set URL auth to public: {exc}", file=sys.stderr)
+        if url:
+            print(f"[sprite] live URL (wakes on request, port 8080 services auto-start): {url}")
+
+    async def _one_shot(message: str) -> dict:
+        result = await _turn(message)
+        response = str(result.output)
+        _persist(message, response)
+        if not args.json:
+            await _report_sprite()
+        payload = {
+            "response": response,
+            "message_history": history_to_json(history),
+            "workspace": (
+                {"provider": workspace_ref.provider, "id": workspace_ref.id}
+                if workspace_ref is not None
+                else None
+            ),
+        }
+        if args.json:
+            print(json.dumps(payload))
+        else:
+            print(response)
+            if workspace_ref is not None:
+                print(f"\n[Sprite: {workspace_ref.id} — resumes on next run]")
+        return payload
+
+    async def _interactive() -> int:
+        print("ReuseCode coding agent (Sprite-backed). Type 'exit' to quit.\n")
+        if workspace_ref is not None:
+            print(f"[reattached workspace: {workspace_ref.id}]\n")
+        while True:
+            try:
+                prompt = input("You > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not prompt:
+                continue
+            if prompt.lower() in {"exit", "quit"}:
+                break
+            try:
+                result = await _turn(prompt)
+            except Exception as exc:
+                print(f"\n[agent error] {exc}\n")
+                continue
+            response = str(result.output)
+            _persist(prompt, response)
+            print(f"\nAgent > {response}\n")
+            if workspace_ref is not None:
+                print(f"[Sprite: {workspace_ref.id}]\n")
+        await _report_sprite()
+        return 0
+
+    if args.message:
+        asyncio.run(_one_shot(args.message))
+        return 0
+    return asyncio.run(_interactive())
 
 
 def _serve_deterministic(host: str, port: int) -> int:
@@ -306,6 +742,22 @@ def _serve_deterministic(host: str, port: int) -> int:
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
             elif self.path == "/healthz":
                 self._send(200, b'{"status":"ok"}', "application/json")
+            elif self.path == "/api/sessions":
+                try:
+                    body = json.dumps({"sessions": asyncio.run(_list_sprite_sessions())}).encode("utf-8")
+                    self._send(200, body, "application/json; charset=utf-8")
+                except Exception as exc:
+                    body = json.dumps({"sessions": [], "error": str(exc)}).encode("utf-8")
+                    self._send(502, body, "application/json; charset=utf-8")
+            elif self.path == "/api/warmup":
+                # Fire-and-forget from the chat UI: wakes the Sprite and runs a
+                # trivial exec so the first real message doesn't pay cold-start.
+                try:
+                    body = json.dumps(asyncio.run(_warm_sprite())).encode("utf-8")
+                    self._send(200, body, "application/json; charset=utf-8")
+                except Exception as exc:
+                    body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    self._send(502, body, "application/json; charset=utf-8")
             else:
                 self._send(404, b"not found", "text/plain")
 
@@ -371,8 +823,13 @@ def _serve_deterministic(host: str, port: int) -> int:
             if not isinstance(history, str) or len(history) > 900_000:
                 self._send(400, b'{"error":"message_history must be a string under 900000 characters"}', "application/json")
                 return
+            session_id = payload.get("session_id", "")
+            if not isinstance(session_id, str) or len(session_id) > 200:
+                self._send(400, b'{"error":"session_id must be a string under 200 characters"}', "application/json")
+                return
+            session_id = _session_slug(session_id)
 
-            # The browser chat is a real multi-turn Gemini agent. Gemini and
+            # The browser chat is a real multi-turn coding agent. The model and
             # all coding tools run inside the Sprite; Fly keeps the API key in
             # its machine secret store and forwards it only for this invocation.
             self.send_response(200)
@@ -392,7 +849,7 @@ def _serve_deterministic(host: str, port: int) -> int:
                 _sse({"stage": stage, "message": message})
 
             try:
-                emit("sprite", "Starting the Gemini coding agent inside your Sprite")
+                emit("sprite", "Starting the coding agent inside your Sprite")
                 from threading import Event, Thread
 
                 heartbeat_stop = Event()
@@ -404,7 +861,8 @@ def _serve_deterministic(host: str, port: int) -> int:
                 heartbeat_thread = Thread(target=heartbeat, daemon=True)
                 heartbeat_thread.start()
                 try:
-                    result = asyncio.run(_run_sprite_agent(message, history))
+                    with _chat_lock(session_id):
+                        result = asyncio.run(_run_sprite_agent(message, history, session_id))
                 finally:
                     heartbeat_stop.set()
                     heartbeat_thread.join(timeout=1)
@@ -548,6 +1006,86 @@ def _cmd_sprite_gateway(args: argparse.Namespace) -> int:
     return 0 if resp.status_code == 200 else 1
 
 
+def _sprite_checkpoint_client(args: argparse.Namespace):
+    """Shared setup for checkpoint subcommands."""
+    from .sprites import build_sprites_client
+
+    settings = _settings()
+    name = getattr(args, "name", None) or settings.sprite_name
+    client = build_sprites_client(settings)
+    return client, name
+
+
+def _cmd_sprite_checkpoint_create(args: argparse.Namespace) -> int:
+    from .sprites import SpritesError
+
+    async def _run() -> int:
+        client, name = _sprite_checkpoint_client(args)
+        try:
+            checkpoint_id = await client.create_checkpoint(name, args.comment)
+            print(checkpoint_id or "(no checkpoint id returned)")
+            return 0 if checkpoint_id else 1
+        except SpritesError as exc:
+            print(f"[sprite] checkpoint failed: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            await client.aclose()
+
+    return asyncio.run(_run())
+
+
+def _cmd_sprite_checkpoint_list(args: argparse.Namespace) -> int:
+    from .sprites import SpritesError
+
+    async def _run() -> int:
+        client, name = _sprite_checkpoint_client(args)
+        try:
+            for ckpt in await client.list_checkpoints(name):
+                comment = f"  # {ckpt.comment}" if ckpt.comment else ""
+                print(f"{ckpt.id}  {ckpt.create_time}{comment}")
+            return 0
+        except SpritesError as exc:
+            print(f"[sprite] list failed: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            await client.aclose()
+
+    return asyncio.run(_run())
+
+
+def _cmd_sprite_checkpoint_restore(args: argparse.Namespace) -> int:
+    from .sprites import SpritesError
+
+    async def _run() -> int:
+        client, name = _sprite_checkpoint_client(args)
+        try:
+            checkpoint_id = args.checkpoint_id
+            if checkpoint_id == "latest":
+                checkpoints = await client.list_checkpoints(name)
+                if not checkpoints:
+                    print("[sprite] no checkpoints found", file=sys.stderr)
+                    return 1
+                checkpoint_id = max(checkpoints, key=lambda c: c.create_time).id
+            if not args.yes:
+                confirm = input(
+                    f"Restore sprite '{name}' to checkpoint {checkpoint_id}? "
+                    "This rewinds the entire filesystem. [y/N] "
+                )
+                if confirm.strip().lower() not in {"y", "yes"}:
+                    print("aborted")
+                    return 1
+            await client.restore_checkpoint(name, checkpoint_id)
+            print(f"restored {name} to {checkpoint_id}")
+            return 0
+        except SpritesError as exc:
+            print(f"[sprite] restore failed: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            await client.aclose()
+
+    return asyncio.run(_run())
+
+
 def _cmd_sprite_run(args: argparse.Namespace) -> int:
     """Deploy ReuseCode into the Sprite and run the pipeline there.
 
@@ -573,14 +1111,21 @@ def _cmd_sprite_run(args: argparse.Namespace) -> int:
                 print(f"[sprite] push failed: {push.stderr or push.raw[:400]}", file=sys.stderr)
                 return 1
 
+            checkpoint_id = None
+            if settings.sprite_checkpoint:
+                try:
+                    checkpoint_id = await client.create_checkpoint(
+                        name, f"pre-sprite-run: {args.idea[:60]}"
+                    )
+                except SpritesError:
+                    checkpoint_id = None
+                if checkpoint_id:
+                    print(f"[sprite] checkpoint {checkpoint_id} (restore: reusecode sprite checkpoint restore {checkpoint_id} --yes)")
+
             idea_env = {"REUSECODE_IDEA": args.idea, "REUSECODE_ROOT": "/work"}
             script = (
-                f"cd -- {shlex.quote(remote)} && "
-                "if ! command -v uv >/dev/null 2>&1; then pip install --user -q uv || python3 -m pip install --user -q uv; fi && "
-                'export PATH="$HOME/.local/bin:$PATH" && '
-                "uv venv --python python3 .venv >/dev/null 2>&1 || true && "
-                "uv pip install --python .venv/bin/python -q -e '.[agent,dev]' && "
-                '.venv/bin/reusecode run "$REUSECODE_IDEA"'
+                _sprite_bootstrap(remote)
+                + '.venv/bin/reusecode run "$REUSECODE_IDEA"'
             )
             print("[sprite] bootstrapping and running the pipeline (this can take a few minutes)...")
             result = await client.exec(name, ["bash", "-c", script], env=idea_env, timeout=args.timeout)
@@ -613,67 +1158,6 @@ def _parse_env(pairs: list[str] | None) -> dict[str, str]:
     return env
 
 
-_CHAT_PAGE = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta name="theme-color" content="#111318" />
-<title>ReuseCode — reuse-first coding agent</title>
-<style>
-  :root{color-scheme:dark;--bg:#111318;--panel:#191c23;--line:#292d37;--muted:#9ca3b4;--text:#eef0f6;--accent:#b7f36b;--accent-ink:#17200d;--blue:#9bbcff}
-  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-  .layout{min-height:100vh;display:grid;grid-template-columns:252px minmax(0,1fr)}aside{border-right:1px solid var(--line);padding:22px 16px;background:#15171d;display:flex;flex-direction:column;gap:22px}
-  .brand{display:flex;align-items:center;gap:11px;padding:3px 7px;font-weight:700;letter-spacing:-.03em;font-size:17px}.mark{width:28px;height:28px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:900}
-  .new{background:#22262f;border:1px solid #353a46;color:var(--text);border-radius:10px;padding:11px 12px;text-align:left;font:inherit;cursor:pointer}.new:hover,.suggestion:hover{border-color:#596174;background:#20232b}
-  .side-label{padding:0 8px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.12em}.side-note{margin-top:auto;color:var(--muted);font-size:12px;padding:0 8px}
-  main{min-width:0;display:flex;flex-direction:column;min-height:100vh}.top{height:66px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 clamp(18px,4vw,54px)}.top-title{font-weight:600}.status{font-size:12px;color:#c8e7a1;display:flex;gap:8px;align-items:center}.dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px #b7f36680}
-  .conversation{width:min(860px,100%);margin:0 auto;flex:1;padding:32px 28px 24px;display:flex;flex-direction:column}.welcome{margin:auto 0;text-align:center;padding:40px 0 28px}.eyebrow{color:var(--accent);font-size:12px;font-weight:650;letter-spacing:.13em;text-transform:uppercase}.welcome h1{font-size:clamp(30px,5vw,46px);line-height:1.1;letter-spacing:-.055em;margin:14px 0 12px}.welcome p{color:var(--muted);max-width:560px;margin:0 auto 27px}.suggestions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;max-width:680px;margin:0 auto}.suggestion{border:1px solid var(--line);background:#171a20;color:#dfe3ec;border-radius:12px;text-align:left;padding:13px 15px;font:13px/1.45 inherit;cursor:pointer}
-  #messages{display:flex;flex-direction:column;gap:22px;padding:8px 0 24px}.message{max-width:100%;display:flex;gap:12px;align-items:flex-start}.message.user{align-self:flex-end;max-width:min(78%,680px);background:#252a34;border:1px solid #333946;border-radius:17px 17px 4px 17px;padding:12px 15px}.avatar{flex:0 0 28px;height:28px;border-radius:9px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-size:12px;font-weight:800}.bubble{min-width:0;flex:1;padding:3px 0;white-space:pre-wrap;overflow-wrap:anywhere}.agent-name{font-size:12px;color:var(--muted);margin:0 0 5px}.activity{font-size:12px;color:var(--muted);margin-top:9px;display:flex;flex-wrap:wrap;gap:6px}.chip{border:1px solid var(--line);border-radius:99px;padding:2px 8px;color:#c0c6d3}.error{color:#ffaaa5}
-  .composer-wrap{position:sticky;bottom:0;background:linear-gradient(transparent,var(--bg) 18%);padding:20px 0 10px}.composer{background:#1b1e25;border:1px solid #383d49;border-radius:16px;padding:10px 12px 9px;box-shadow:0 10px 35px #0003}.composer:focus-within{border-color:#69784f}.composer textarea{display:block;width:100%;resize:vertical;min-height:56px;max-height:220px;border:0;outline:0;background:transparent;color:var(--text);font:inherit;padding:7px 7px}.composer textarea::placeholder{color:#777f8f}.compose-foot{display:flex;align-items:center;justify-content:space-between;padding:2px 3px 0 7px;color:var(--muted);font-size:11px}.send{border:0;border-radius:9px;background:var(--accent);color:var(--accent-ink);font:700 13px inherit;padding:8px 14px;cursor:pointer}.send:disabled{opacity:.55;cursor:wait}.footer-note{text-align:center;color:#767e8c;font-size:11px;padding:4px 0 6px}
-  @media(max-width:720px){.layout{grid-template-columns:1fr}aside{display:none}.conversation{padding:22px 16px 16px}.top{padding:0 18px}.suggestions{grid-template-columns:1fr}.message.user{max-width:90%}.welcome{padding-top:22px}}
-</style>
-</head>
-<body>
-<div class="layout">
-  <aside><div class="brand"><span class="mark">R</span> ReuseCode</div><button class="new" id="newChat">＋&nbsp; New chat</button><div class="side-label">Your workspace</div><div class="side-note">Research first. Build on proven code.<br><br>Gemini runs inside your Fly Sprite. GitHub access stays with the Sprite Connector.</div></aside>
-  <main><header class="top"><div class="top-title">Coding workspace</div><div class="status"><span class="dot"></span> Sprite ready&nbsp; · &nbsp;Gemini</div></header>
-    <section class="conversation"><div id="welcome" class="welcome"><div class="eyebrow">Reuse before you build</div><h1>What are we making?</h1><p>Describe the project or coding task. ReuseCode researches GitHub implementations first, explains its evidence, then works in the Sprite when you ask it to build.</p><div class="suggestions"><button class="suggestion">Find a solid Python + SQLite school management foundation, then add student enrollment and academic reports.</button><button class="suggestion">Compare open-source issue trackers for a small team. Inspect their tests, licenses, and extension points.</button></div></div>
-      <div id="messages" aria-live="polite" aria-label="Conversation"></div>
-      <div class="composer-wrap"><div id="form" class="composer" role="form"><textarea id="message" rows="2" placeholder="Ask ReuseCode to research a project or work on code…"></textarea><div class="compose-foot"><span>Enter to send · Shift + Enter for a new line</span><button class="send" id="send" type="button">Send&nbsp; ↗</button></div></div><div class="footer-note">Research and code execution run in an isolated Fly.io Sprite.</div></div>
-    </section>
-  </main>
-</div>
-<script>
-  const messagesEl=document.getElementById('messages'), welcome=document.getElementById('welcome'), input=document.getElementById('message'), send=document.getElementById('send');
-  function readSession(key,fallback){try{return sessionStorage.getItem(key)||fallback}catch{return fallback}}
-  function writeSession(key,value){try{sessionStorage.setItem(key,value)}catch{}}
-  let transcript;try{transcript=JSON.parse(readSession('reusecode-transcript','[]'));if(!Array.isArray(transcript))transcript=[]}catch{transcript=[]}
-  let messageHistory=readSession('reusecode-history','');
-  function render(role,text,tools=[]){welcome.hidden=true;const row=document.createElement('div');row.className='message '+(role==='user'?'user':'assistant');if(role==='assistant'){const avatar=document.createElement('div');avatar.className='avatar';avatar.textContent='R';row.appendChild(avatar);const body=document.createElement('div');body.className='bubble';const name=document.createElement('div');name.className='agent-name';name.textContent='ReuseCode';body.append(name);const content=document.createElement('div');content.textContent=text;body.append(content);if(tools.length){const activity=document.createElement('div');activity.className='activity';const label=document.createElement('span');label.textContent='Sprite tools';activity.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activity.append(chip)});body.append(activity)}row.append(body)}else{row.textContent=text}messagesEl.append(row);row.scrollIntoView({behavior:'smooth',block:'end'});return row}
-  function restore(){if(transcript.length)transcript.forEach(m=>render(m.role,m.content,m.tools||[]))}
-  restore();
-  document.querySelectorAll('.suggestion').forEach(b=>b.onclick=()=>{input.value=b.textContent;input.focus()});
-  document.getElementById('newChat').onclick=()=>{transcript=[];messageHistory='';try{sessionStorage.removeItem('reusecode-transcript');sessionStorage.removeItem('reusecode-history')}catch{}messagesEl.replaceChildren();welcome.hidden=false;input.focus()};
-  async function submitMessage(){const text=input.value.trim();if(!text||send.disabled)return;input.value='';send.disabled=true;render('user',text);transcript.push({role:'user',content:text});writeSession('reusecode-transcript',JSON.stringify(transcript));const pending=render('assistant','Starting the Gemini agent in your Sprite…');const body=pending.querySelector('.bubble');const content=body.lastElementChild;const activities=document.createElement('div');activities.className='activity';body.append(activities);
-    try {
-      const resp=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,message_history:messageHistory})});
-      if(!resp.ok)throw new Error((await resp.text())||('HTTP '+resp.status));
-      const reader=resp.body.getReader(),dec=new TextDecoder();let buf='',tools=[];
-      for(;;){const part=await reader.read();if(part.done)break;buf+=dec.decode(part.value,{stream:true});let idx;while((idx=buf.indexOf('\n\n'))>=0){const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);for(const line of chunk.split('\n')){if(!line.startsWith('data: '))continue;const ev=JSON.parse(line.slice(6));if(ev.stage==='tool'){tools.push(ev.message);activities.replaceChildren();const label=document.createElement('span');label.textContent='Used';activities.append(label);tools.forEach(t=>{const chip=document.createElement('span');chip.className='chip';chip.textContent=t;activities.append(chip)})}else if(ev.stage==='done'){content.textContent=ev.response||'No response returned.';messageHistory=ev.message_history||messageHistory;writeSession('reusecode-history',messageHistory);transcript.push({role:'assistant',content:content.textContent,tools});writeSession('reusecode-transcript',JSON.stringify(transcript))}else if(ev.stage==='error'){content.textContent='Error: '+ev.message;content.classList.add('error')}}}}
-    }catch(err){content.textContent='The agent could not finish this turn: '+err.message;content.classList.add('error');transcript.push({role:'assistant',content:content.textContent});writeSession('reusecode-transcript',JSON.stringify(transcript))}
-    finally {
-      send.disabled=false;input.focus();
-    }
-  }
-  send.addEventListener('click',submitMessage);
-  input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submitMessage()}});
-</script>
-</body>
-</html>
-"""
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="reusecode", description="Reuse-first software engineering agent.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -703,8 +1187,20 @@ def build_parser() -> argparse.ArgumentParser:
     web.add_argument("--offline", action="store_true")
     web.set_defaults(func=_cmd_web)
 
-    agent_chat = sub.add_parser("agent-chat", help="run a Gemini coding-agent turn inside a Sprite")
+    agent_chat = sub.add_parser("agent-chat", help="run an LLM coding-agent turn inside a Sprite")
     agent_chat.set_defaults(func=_cmd_agent_chat)
+
+    code_agent = sub.add_parser(
+        "code-agent",
+        help="interactive coding agent: pydantic-ai-harness + SpritesSandbox (needs 'harness' extra)",
+    )
+    code_agent.add_argument("--message", default=None, help="run a single turn and exit")
+    code_agent.add_argument("--sprite", default=None, help="pin the Sprite name (default: pydantic-ai-*)")
+    code_agent.add_argument("--working-dir", default=None, help="project dir inside the Sprite (default: /home/sprite/project)")
+    code_agent.add_argument("--no-sub-agents", action="store_true", help="disable Coder() sub-agents")
+    code_agent.add_argument("--public-url", action="store_true", help="make the Sprite URL publicly accessible (no auth)")
+    code_agent.add_argument("--json", action="store_true", help="emit the turn result as JSON")
+    code_agent.set_defaults(func=_cmd_code_agent)
 
     sprite = sub.add_parser("sprite", help="manage the Fly.io Sprite ReuseCode runs in")
     sprite_sub = sprite.add_subparsers(dest="sprite_command", required=True)
@@ -730,6 +1226,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     gateway = sprite_sub.add_parser("gateway", help="list connectors granted to Sprites")
     gateway.set_defaults(func=_cmd_sprite_gateway)
+
+    checkpoint_sub = sprite_sub.add_parser(
+        "checkpoint", help="snapshot / restore the Sprite filesystem"
+    )
+    checkpoint_sub = checkpoint_sub.add_subparsers(dest="checkpoint_command", required=True)
+
+    ckpt_create = checkpoint_sub.add_parser("create", help="create a filesystem checkpoint")
+    ckpt_create.add_argument("--name", default=None)
+    ckpt_create.add_argument("--comment", default="", help="checkpoint comment")
+    ckpt_create.set_defaults(func=_cmd_sprite_checkpoint_create)
+
+    ckpt_list = checkpoint_sub.add_parser("list", help="list checkpoints")
+    ckpt_list.add_argument("--name", default=None)
+    ckpt_list.set_defaults(func=_cmd_sprite_checkpoint_list)
+
+    ckpt_restore = checkpoint_sub.add_parser(
+        "restore", help="roll the filesystem back to a checkpoint (destructive)"
+    )
+    ckpt_restore.add_argument("checkpoint_id", help="checkpoint id (or 'latest')")
+    ckpt_restore.add_argument("--name", default=None)
+    ckpt_restore.add_argument("--yes", action="store_true", help="skip confirmation")
+    ckpt_restore.set_defaults(func=_cmd_sprite_checkpoint_restore)
 
     srun = sprite_sub.add_parser("run", help="deploy ReuseCode into the Sprite and run an idea there")
     srun.add_argument("idea", help="natural-language description of the software idea")

@@ -147,3 +147,87 @@ class MemoryStore:
 
     def list_metrics(self) -> list[dict[str, Any]]:
         return [self._read_json(p) for p in sorted((self.paths.memory_dir / "metrics").glob("*.json"))]
+
+    # -- long-term notes (agent-written memories) ---------------------------
+    def append_note(self, text: str) -> Path:
+        """Append a free-text memory note (JSONL) that survives across runs."""
+        record = {"ts": datetime.now(timezone.utc).isoformat(), "text": text}
+        _guard_no_secrets(record)
+        path = self.paths.memory_dir / "notes.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return path
+
+    def recent_notes(self, limit: int = 30) -> list[dict[str, Any]]:
+        path = self.paths.memory_dir / "notes.jsonl"
+        if not path.exists():
+            return []
+        lines = path.read_text(encoding="utf-8").splitlines()
+        notes: list[dict[str, Any]] = []
+        for line in lines[-limit:]:
+            try:
+                notes.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return notes
+
+    # -- chat transcripts ---------------------------------------------------
+    def _chat_path(self, session_id: str) -> Path:
+        return self.paths.chats_dir / f"{slugify(session_id, 80)}.jsonl"
+
+    def save_chat_turn(self, session_id: str, role: str, content: str) -> Path:
+        """Append one chat turn to the session's persistent transcript."""
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "role": role,
+            "content": content[:20_000],
+        }
+        _guard_no_secrets(record)
+        path = self._chat_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return path
+
+    def chat_history(self, session_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        path = self._chat_path(session_id)
+        if not path.exists():
+            return []
+        turns: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+            try:
+                turns.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return turns
+
+    # -- full message history (pydantic-ai JSON, stored opaquely) ------------
+    def _history_path(self, session_id: str) -> Path:
+        return self.paths.chats_dir / f"{slugify(session_id, 80)}.messages.json"
+
+    def save_message_history(self, session_id: str, raw: str) -> Path:
+        """Persist the raw pydantic-ai message-history JSON for a session."""
+        path = self._history_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw, encoding="utf-8")
+        return path
+
+    def load_message_history(self, session_id: str) -> str | None:
+        path = self._history_path(session_id)
+        if not path.exists():
+            return None
+        raw = path.read_text(encoding="utf-8")
+        return raw or None
+
+    def recall_context(self, limit: int = 30) -> dict[str, Any]:
+        """Compact digest of everything the agent should remember."""
+        ideas = [
+            {"title": i.get("title"), "saved_at": i.get("saved_at")}
+            for i in self.list_ideas()[-10:]
+            if isinstance(i, dict)
+        ]
+        return {
+            "notes": self.recent_notes(limit),
+            "recent_ideas": ideas,
+        }

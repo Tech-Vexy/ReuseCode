@@ -8,8 +8,9 @@
 # Change `app` to a globally-unique name before deploying.
 #
 # Required runtime secrets for the web coding agent:
-#   fly secrets set GOOGLE_API_KEY="<gemini-api-key>" SPRITE_TOKEN="<sprites-api-token>"
-# Optional: REUSECODE_SPRITE_NAME (default: reusecode)
+#   fly secrets set NVIDIA_API_KEY="<nvidia-nim-api-key>" SPRITE_TOKEN="<sprites-api-token>"
+# Optional: REUSECODE_SPRITE_NAME (default: reusecode), REUSECODE_MODEL,
+#           REUSECODE_LLM_BASE_URL (default: https://integrate.api.nvidia.com/v1)
 
 app = "reusecode"
 primary_region = "iad"
@@ -21,7 +22,7 @@ primary_region = "iad"
 [env]
   # Documented runtime workspace inside the machine.
   REUSECODE_ROOT = "/work"
-  REUSECODE_MODEL = "google:gemini-3.8-flash"
+  REUSECODE_MODEL = "nvidia:meta/llama-3.3-70b-instruct"
 
 [http_service]
   # The container binds 0.0.0.0:8080; Fly proxies public HTTPS to this port.

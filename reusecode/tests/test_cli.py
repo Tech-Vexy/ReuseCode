@@ -99,3 +99,54 @@ def test_cli_sprite_ensure_closes_client_in_same_loop(monkeypatch, capsys):
     assert len(loops) == 2
     assert loops[0] is loops[1]
     assert json.loads(capsys.readouterr().out)["name"] == "reusecode"
+
+
+def test_trim_history_json_drops_oldest_pairs():
+    from reusecode.main import _trim_history_json
+
+    msgs = []
+    for i in range(10):
+        msgs.append({"kind": "request", "parts": [{"part_kind": "user-prompt", "content": f"q{i}"}]})
+        msgs.append({"kind": "response", "parts": [{"part_kind": "text", "content": f"a{i}"}]})
+    raw = json.dumps(msgs)
+    trimmed = json.loads(_trim_history_json(raw, max_messages=6, max_chars=10**9))
+    assert len(trimmed) == 6
+    # Pairs stay intact: first kept message must be a request.
+    assert trimmed[0]["kind"] == "request"
+
+
+def test_trim_history_json_respects_char_budget():
+    from reusecode.main import _trim_history_json
+
+    msgs = [
+        {"kind": "request", "parts": [{"part_kind": "user-prompt", "content": "x" * 500}]},
+        {"kind": "response", "parts": [{"part_kind": "text", "content": "y" * 500}]},
+        {"kind": "request", "parts": [{"part_kind": "user-prompt", "content": "z"}]},
+        {"kind": "response", "parts": [{"part_kind": "text", "content": "w"}]},
+    ]
+    trimmed = json.loads(_trim_history_json(json.dumps(msgs), max_messages=80, max_chars=900))
+    assert len(trimmed) == 2
+    assert trimmed[0]["parts"][0]["content"] == "z"
+
+
+def test_trim_history_json_passthrough():
+    from reusecode.main import _trim_history_json
+
+    assert _trim_history_json("not json", 10, 10) == "not json"
+    small = '[{"kind":"request","parts":[]}]'
+    assert _trim_history_json(small, 10, 10**9) == small
+
+
+def test_update_session_index_upserts(tmp_path, monkeypatch):
+    from reusecode.main import _update_session_index, _session_index_path
+
+    monkeypatch.setenv("REUSECODE_ROOT", str(tmp_path / "chats" / "s1"))
+    _update_session_index("s1", "first title")
+    _update_session_index("s1", "later message")
+    _update_session_index("s2", "other chat")
+
+    index = _session_index_path()
+    assert index == tmp_path / "chats" / "_index.jsonl"
+    entries = {json.loads(line)["id"]: json.loads(line) for line in index.read_text().splitlines()}
+    assert entries["s1"]["title"] == "first title"  # first title wins
+    assert "updated" in entries["s1"] and "updated" in entries["s2"]

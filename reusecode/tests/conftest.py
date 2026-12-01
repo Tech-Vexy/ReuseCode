@@ -40,6 +40,13 @@ def connector() -> FixtureGitHubConnector:
 
 
 @pytest.fixture
+def store(workspace: WorkspacePaths) -> "MemoryStore":
+    from reusecode.memory.store import MemoryStore
+
+    return MemoryStore(workspace)
+
+
+@pytest.fixture
 def agent(offline_settings: Settings, workspace: WorkspacePaths) -> ReuseCodeAgent:
     return ReuseCodeAgent(
         settings=offline_settings,

@@ -20,6 +20,7 @@ The token is only ever sent as an ``Authorization: Bearer`` header to
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import shlex
@@ -71,6 +72,15 @@ class SpriteInfo(BaseModel):
     url: str = ""
     status: str = ""
     organization: str = ""
+
+
+class SpriteCheckpoint(BaseModel):
+    """Point-in-time filesystem snapshot of a Sprite."""
+
+    id: str
+    create_time: str = ""
+    comment: str | None = None
+    history: list[str] | None = None
 
 
 class ExecResult(BaseModel):
@@ -188,16 +198,35 @@ class SpritesClient:
         exec_id = uuid.uuid4().hex
         stdout_path = f"/tmp/reusecode-exec-{exec_id}.stdout"
         stderr_path = f"/tmp/reusecode-exec-{exec_id}.stderr"
+        env_path = f"/tmp/reusecode-env-{exec_id}"
         script = (
             f'out="{stdout_path}"; err="{stderr_path}"; '
             'umask 077; mkdir -p /tmp && '
+        )
+        cleanup = ""
+        if env:
+            # Secrets must not travel in the exec URL (query strings can end up
+            # in API logs). Write them to a private file and source it instead.
+            env_body = "".join(f"export {key}={shlex.quote(str(value))}\n" for key, value in env.items())
+            await self.write_file(name, env_path, env_body.encode("utf-8"))
+            script += f'chmod 600 "{env_path}" 2>/dev/null; . "{env_path}"; '
+            cleanup = f'rm -f "{env_path}"; '
+        script += (
             '"$@" >"$out" 2>"$err"; rc=$?; '
+            f'{cleanup}'
             'exit "$rc"'
         )
         remote_argv = ["bash", "-c", script, "reusecode-exec", *argv]
-        transport = await self._exec_http(
-            name, remote_argv, cwd=cwd, env=env, stdin=stdin, timeout=timeout
-        )
+        try:
+            transport = await self._exec_http(
+                name, remote_argv, cwd=cwd, stdin=stdin, timeout=timeout
+            )
+        finally:
+            if env:
+                try:
+                    await self.delete_path(name, env_path)
+                except SpritesError:
+                    pass
         if transport.timed_out or transport.returncode is None:
             return ExecResult(
                 argv=argv,
@@ -300,6 +329,63 @@ class SpritesClient:
             json={"path": path, "workingDir": working_dir, "recursive": False, "asRoot": False},
         )
 
+    async def create_checkpoint(self, name: str, comment: str = "") -> str | None:
+        """Snapshot the Sprite filesystem; returns the new checkpoint id.
+
+        The API answers with an NDJSON event stream; the checkpoint id is not
+        guaranteed to appear in it, so we diff the checkpoint list before and
+        after creation and return the newest entry.
+        """
+        before = {c.id for c in await self.list_checkpoints(name)}
+        payload = {"comment": comment} if comment else {}
+        await self._request("POST", f"/v1/sprites/{name}/checkpoint", json=payload)
+        after = await self.list_checkpoints(name)
+        new = [c for c in after if c.id not in before]
+        if new:
+            return max(new, key=lambda c: c.create_time).id
+        return after[0].id if after else None
+
+    async def list_checkpoints(self, name: str) -> list[SpriteCheckpoint]:
+        resp = await self._request("GET", f"/v1/sprites/{name}/checkpoints")
+        items = resp.json()
+        if isinstance(items, dict):
+            items = items.get("checkpoints", items.get("data", []))
+        return [
+            SpriteCheckpoint(
+                id=str(item.get("id", "")),
+                create_time=str(item.get("create_time", "")),
+                comment=item.get("comment"),
+                history=item.get("history"),
+            )
+            for item in items or []
+        ]
+
+    async def get_checkpoint(self, name: str, checkpoint_id: str) -> SpriteCheckpoint | None:
+        resp = await self._request(
+            "GET", f"/v1/sprites/{name}/checkpoints/{_quote(checkpoint_id)}"
+        )
+        if resp.status_code == 404:
+            return None
+        data = resp.json()
+        return SpriteCheckpoint(
+            id=str(data.get("id", "")),
+            create_time=str(data.get("create_time", "")),
+            comment=data.get("comment"),
+            history=data.get("history"),
+        )
+
+    async def set_url_auth(self, name: str, auth: str) -> None:
+        """Set the Sprite URL auth mode: ``public`` or ``sprite`` (private)."""
+        await self._request(
+            "PUT", f"/v1/sprites/{name}", json={"url_settings": {"auth": auth}}
+        )
+
+    async def restore_checkpoint(self, name: str, checkpoint_id: str) -> None:
+        """Roll the Sprite filesystem back to a checkpoint (destructive)."""
+        await self._request(
+            "POST", f"/v1/sprites/{name}/checkpoints/{_quote(checkpoint_id)}/restore"
+        )
+
     async def push_directory(self, name: str, local_dir: str | Path, remote_dir: str) -> ExecResult:
         """Upload a local directory into the Sprite as a gzipped tarball.
 
@@ -343,20 +429,41 @@ def _is_sensitive_path(path: Path) -> bool:
     return False
 
 
+def _iter_pack_files(root: Path):
+    for path in sorted(root.rglob("*")):
+        if (
+            any(part in _SKIP_DIRS for part in path.parts)
+            or _is_sensitive_path(path)
+            or path.suffix == ".pyc"
+        ):
+            continue
+        if path.is_file():
+            yield path
+
+
 def _tar_gz(root: Path) -> bytes:
     """Pack ``root``'s *contents* into a gzip tarball in memory."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for path in sorted(root.rglob("*")):
-            if (
-                any(part in _SKIP_DIRS for part in path.parts)
-                or _is_sensitive_path(path)
-                or path.suffix == ".pyc"
-            ):
-                continue
-            if path.is_file():
-                tar.add(path, arcname=path.relative_to(root).as_posix())
+        for path in _iter_pack_files(root):
+            tar.add(path, arcname=path.relative_to(root).as_posix())
     return buf.getvalue()
+
+
+def archive_fingerprint(root: str | Path) -> str:
+    """Deterministic sha256 over the packable tree's paths and contents.
+
+    Unlike hashing the tarball itself (gzip embeds a timestamp), this is
+    stable across calls, so it can detect "source unchanged" pushes.
+    """
+    root = Path(root)
+    digest = hashlib.sha256()
+    for path in _iter_pack_files(root):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 # Exec frame types (Sprites binary protocol; see @fly/sprites StreamID).

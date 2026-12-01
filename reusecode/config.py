@@ -87,6 +87,10 @@ class WorkspacePaths(BaseModel):
         return self.memory_dir / "repositories"
 
     @property
+    def chats_dir(self) -> Path:
+        return self.memory_dir / "chats"
+
+    @property
     def project_dir(self) -> Path:
         return self.root / "project"
 
@@ -107,6 +111,7 @@ class WorkspacePaths(BaseModel):
             self.memory_dir,
             self.ideas_dir,
             self.repositories_dir,
+            self.chats_dir,
             self.project_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
@@ -153,10 +158,41 @@ class Settings(BaseModel):
     clone_depth: int = Field(default_factory=lambda: _env_int("REUSECODE_CLONE_DEPTH", 1))
 
     # --- Model / agent -----------------------------------------------------
-    model_name: str = Field(default_factory=lambda: os.environ.get("REUSECODE_MODEL", "google:gemini-3.8-flash"))
+    # Any pydantic-ai model string. The default targets NVIDIA NIM through its
+    # OpenAI-compatible endpoint; override REUSECODE_MODEL for another model
+    # (e.g. "openai:gpt-4o", "anthropic:claude-...").
+    model_name: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_MODEL", "nvidia:meta/llama-3.3-70b-instruct")
+    )
+    # OpenAI-compatible chat endpoint used for "nvidia:"/unprefixed model
+    # specs. Defaults to NVIDIA NIM. "openai:"-prefixed specs always use
+    # pydantic-ai's native OpenAI provider instead.
+    llm_base_url: str = Field(
+        default_factory=lambda: os.environ.get(
+            "REUSECODE_LLM_BASE_URL", "https://integrate.api.nvidia.com/v1"
+        ).strip()
+    )
+    # API key for ``llm_base_url``. Accepts NVIDIA_API_KEY (nvapi-...),
+    # REUSECODE_LLM_API_KEY or OPENAI_API_KEY. Never persisted or logged.
+    llm_api_key: str | None = Field(
+        default_factory=lambda: (
+            os.environ.get("REUSECODE_LLM_API_KEY")
+            or os.environ.get("NVIDIA_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or None
+        )
+    )
     # Model for the conversational Pydantic AI agent. Empty = ``model_name``.
     # Accepts any pydantic-ai model string.
     agent_model: str = Field(default_factory=lambda: os.environ.get("REUSECODE_AGENT_MODEL", "").strip())
+    # Usage caps for one conversational agent turn (0 = unlimited).
+    agent_request_limit: int = Field(default_factory=lambda: _env_int("REUSECODE_AGENT_REQUEST_LIMIT", 30))
+    agent_tool_call_limit: int = Field(default_factory=lambda: _env_int("REUSECODE_AGENT_TOOL_CALL_LIMIT", 40))
+    # Context-window management for the conversational agent: maximum number of
+    # history messages kept, and a character budget; oldest request/response
+    # pairs are dropped first when either limit is exceeded.
+    history_max_messages: int = Field(default_factory=lambda: _env_int("REUSECODE_HISTORY_MAX_MESSAGES", 80))
+    history_max_chars: int = Field(default_factory=lambda: _env_int("REUSECODE_HISTORY_MAX_CHARS", 300_000))
 
     # --- Fly.io Sprites -----------------------------------------------------
     # Token for the Sprites control-plane API (api.sprites.dev). Accepts
@@ -181,6 +217,11 @@ class Settings(BaseModel):
     # Remote directory inside the Sprite that receives the pushed source tree.
     sprite_remote_dir: str = Field(
         default_factory=lambda: os.environ.get("REUSECODE_SPRITE_REMOTE_DIR", "/work/reusecode")
+    )
+    # Snapshot the Sprite filesystem before an implementing run so a failed
+    # agent experiment can be rewound with `reusecode sprite checkpoint restore`.
+    sprite_checkpoint: bool = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_SPRITE_CHECKPOINT", "1") not in {"0", "false", "no"}
     )
 
     # --- Pinecone vector memory (optional Sprites Connector) -----------------
@@ -215,9 +256,10 @@ class Settings(BaseModel):
 
     def redacted(self) -> dict:
         """Return a loggable view of the settings with secrets removed."""
-        return self.model_dump(mode="json", exclude={"github_token", "sprite_token"}) | {
+        return self.model_dump(mode="json", exclude={"github_token", "sprite_token", "llm_api_key"}) | {
             "github_token": "<redacted>" if self.github_token else None,
             "sprite_token": "<redacted>" if self.sprite_token else None,
+            "llm_api_key": "<redacted>" if self.llm_api_key else None,
         }
 
     @classmethod

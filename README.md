@@ -64,18 +64,20 @@ source .venv/bin/activate
 ```
 
 The activation puts the `reusecode` command on your `PATH`. The `.[agent]` extra
-installs Pydantic AI and Google's Gemini SDK for the conversational coding agent.
+installs Pydantic AI and the OpenAI client used to reach the model endpoint.
 
 ### Start the web service (recommended)
 
-Open <http://localhost:8090> for a multi-turn coding-agent workspace. Gemini
+Open <http://localhost:8090> for a multi-turn coding-agent workspace. The model
 and its research and coding tools run inside the Sprite. The browser does not
-handle provider or Sprite API tokens. For a local web session, configure the
-Gemini and Sprite credentials in the server environment:
+handle provider or Sprite API tokens. The agent talks to an OpenAI-compatible
+endpoint — NVIDIA NIM (`https://integrate.api.nvidia.com/v1`) by default — so
+for a local web session configure the model and Sprite credentials in the
+server environment:
 
 ```bash
 export SPRITE_TOKEN="<your Sprites API token>"
-export GOOGLE_API_KEY="<your Gemini API key>"
+export NVIDIA_API_KEY="<your NVIDIA NIM API key>"   # or OPENAI_API_KEY / REUSECODE_LLM_API_KEY
 reusecode web --engine builtin --host 0.0.0.0 --port 8090
 ```
 
@@ -203,23 +205,44 @@ committing resources to new implementations._
 ## Deployment — Fly.io Machines controlling Sprites
 
 Deploy the web service to a Fly Machine. The browser is the coding-agent
-interface; every Gemini turn, GitHub research action, repository clone, code
+interface; every model turn, GitHub research action, repository clone, code
 edit and test runs inside the configured Sprite. The Sprite's GitHub Connector
 is used from that Sprite.
 
-Set these values as Fly Machine secrets. `GOOGLE_API_KEY` is the Gemini API
-credential, and `SPRITE_TOKEN` lets the controller invoke the Sprite. Set
-The browser page does not prompt for or store any API token. The default model is `google:gemini-3.8-flash`;
-`REUSECODE_MODEL` can select another Pydantic AI model identifier.
+Set these values as Fly Machine secrets. `NVIDIA_API_KEY` is the model API
+credential for the OpenAI-compatible endpoint (NVIDIA NIM by default), and
+`SPRITE_TOKEN` lets the controller invoke the Sprite.
+The browser page does not prompt for or store any API token. The default model is
+`nvidia:meta/llama-3.3-70b-instruct`; `REUSECODE_MODEL` can select another model
+and `REUSECODE_LLM_BASE_URL` another OpenAI-compatible endpoint.
 
 ```bash
-fly secrets set GOOGLE_API_KEY="<Gemini API key>" SPRITE_TOKEN="<Sprites API token>" --app reusecode
+fly secrets set NVIDIA_API_KEY="<NVIDIA NIM API key>" SPRITE_TOKEN="<Sprites API token>" --app reusecode
 fly deploy
 ```
 
 Open <https://reusecode.fly.dev/> to use the web coding agent. Its provider key
 stays in the Fly secret store and is forwarded only to the Sprite for the live
 agent invocation; GitHub authentication remains with the Sprite Connector.
+
+### Zero-secret model access via a Sprites Connector
+
+Sprites can broker credentials through Connectors instead of environment
+variables. To keep the model key out of the Sprite entirely, create a connector
+for your model provider (OpenAI, OpenRouter, Anthropic, or a custom HTTP API for
+NVIDIA NIM), then point the agent at the connector's gateway URL:
+
+```bash
+fly secrets set REUSECODE_LLM_BASE_URL="https://api.sprites.dev/v1/gateway/<provider>/<id>" \
+              REUSECODE_MODEL="meta/llama-3.3-70b-instruct" \
+              SPRITE_TOKEN="<Sprites API token>" --app reusecode
+```
+
+When `REUSECODE_LLM_BASE_URL` is set without a key, the gateway attaches the
+credential in flight and a placeholder satisfies the OpenAI client. You can
+combine this with `fly secrets`/`sprite` egress policies to allow only the
+endpoints the agent needs (the model gateway, `api.github.com` via the GitHub
+connector, and package registries).
 
 See [`HACKSGIVING_SUBMISSION.md`](HACKSGIVING_SUBMISSION.md) for a focused demo
 flow, API example, project description, and submission checklist.
@@ -246,6 +269,25 @@ reusecode sprite push              # upload the source tree only
 reusecode sprite exec -- pwd       # run any command inside the Sprite
 reusecode sprite gateway           # list connectors configured for the org
 ```
+
+### Checkpoints — rewind the Sprite filesystem
+
+Sprites support ~1s copy-on-write filesystem snapshots. ReuseCode snapshots
+the Sprite automatically before every implementing run (`reusecode sprite
+run`, `/api/run` with implementation enabled); on failure the error message
+includes the checkpoint id and the exact restore command. Disable with
+`REUSECODE_SPRITE_CHECKPOINT=0`.
+
+```bash
+reusecode sprite checkpoint create --comment "before experiment"
+reusecode sprite checkpoint list
+reusecode sprite checkpoint restore <id>        # or 'latest'; asks for confirmation
+reusecode sprite checkpoint restore <id> --yes  # non-interactive rewind
+```
+
+Restoring rewinds the **entire** filesystem — including `/work` workspaces,
+cloned repos and chat memory — back to the snapshot. Checkpoints persist on
+the Sprite's durable disk and bill as storage only for blocks written.
 
 ### How the agent is used
 
@@ -321,10 +363,54 @@ started with `sprite exec` directly is not a persistent service: it stops when
 the Sprite hibernates. Use `sprite config update --url-auth public` if the URL
 should be reachable without Sprite authentication; the default is private.
 
+### Coding agent — pydantic-ai-harness + SpritesSandbox
+
+`reusecode code-agent` is a second agent mode, built on the official
+[`pydantic-ai-harness`](https://ai.pydantic.dev) integration: the agent runs on
+the controller while `SpritesSandbox` provisions a persistent Sprite and
+`Coder` gives it native file-edit, search and shell tools (plus its own
+`delegate_task` sub-agents). Unlike `agent-chat` — which execs `reusecode`
+inside the Sprite — there is no source push or per-turn bootstrap; the Sprite
+just sleeps when idle and keeps its disk.
+
+```bash
+pip install 'reusecode[agent,harness]'   # harness extra: pydantic-ai-harness[sprites,coder]
+export SPRITE_TOKEN="..."               # any REUSECODE sprite token env name works
+export NVIDIA_API_KEY="..."
+
+reusecode code-agent                              # interactive REPL
+reusecode code-agent --message "Add a /health route and test it"
+reusecode code-agent --sprite my-sprite           # pin the Sprite name
+```
+
+The `WorkspaceRef` is persisted under `memory/code_workspace.json`, so the
+next invocation reattaches to the same Sprite — same virtualenv, clones and
+uncommitted edits. Full message history persists per session
+(`code-agent`) via the memory store. Flags: `--working-dir`
+(default `/home/sprite/project`), `--no-sub-agents`, `--public-url`, `--json`.
+
+The agent is instructed to keep web apps reachable the Sprite way: bind
+`0.0.0.0:8080`, never `nohup`/`&`, and register the server via
+`sprite-env services create … --http-port 8080` so Fly's proxy auto-wakes the
+Sprite and starts the service on incoming HTTPS requests. Two companion tools
+make this verifiable: `manage_sprite_service` (list/create/start/stop/restart/
+delete via the sprites-py SDK) and `inspect_sprite_service`, which reads the
+service state from `/.sprite/logs/services/<name>.log`, probes the live HTTPS
+URL (Bearer auth on private URLs), and raises `ModelRetry` with the log tail
+when a deployment is unhealthy so the agent self-heals. A third tool,
+`create_sprite_checkpoint`, snapshots the Sprite filesystem (~300 ms CoW) —
+the agent is instructed to checkpoint *before* edits, and `inspect_sprite_service`
+restores that checkpoint automatically (`auto_rollback`, tracked via
+`DeployState.last_checkpoint_id`, persisted next to the workspace ref) when
+verification fails, so broken deploys rewind in place. When a session ends,
+the Sprite's live URL is printed (it stays asleep at zero compute cost until a
+request arrives); `--public-url` switches the URL from private (Bearer token)
+to public browser access via `PUT /v1/sprites/{name}` `url_settings.auth`.
+
 ### Running locally
 
 Run the web service on your development machine and have it control a Sprite by
-setting `SPRITE_TOKEN` and `GOOGLE_API_KEY`, then start
+setting `SPRITE_TOKEN` and `NVIDIA_API_KEY`, then start
 `reusecode web --engine builtin --host 127.0.0.1 --port 8090`. API calls and the
 browser interface use the Sprite. For direct local research without a Sprite,
 run `reusecode run "<idea>"` instead.

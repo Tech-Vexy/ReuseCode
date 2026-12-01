@@ -57,6 +57,19 @@ def _exec_files_handler(
                 seen["auth"] = request.headers.get("authorization")
                 seen["stdin"] = request.content
             return httpx.Response(200, content=bytes([0x03, exit_code]))
+        if request.method == "PUT" and request.url.path.endswith("/fs/write"):
+            if seen is not None:
+                seen.setdefault("writes", []).append(
+                    (request.url.params.get("path", ""), request.content)
+                )
+            return httpx.Response(200)
+        if request.method == "DELETE" and request.url.path.endswith("/fs/delete"):
+            if seen is not None:
+                try:
+                    seen.setdefault("deletes", []).append(json.loads(request.content).get("path", ""))
+                except Exception:
+                    seen.setdefault("deletes", []).append("")
+            return httpx.Response(200)
         if request.method == "GET" and request.url.path.endswith("/fs/read"):
             path = request.url.params.get("path", "")
             if path.endswith(".stdout"):
@@ -146,7 +159,11 @@ async def test_exec_sends_cmd_env_dir_params():
     assert "cmd=bash" in seen["query"] and "cmd=-c" in seen["query"]
     assert "cmd=echo%20hi" in seen["query"] or "cmd=echo+hi" in seen["query"]
     assert "dir=%2Fwork" in seen["query"] or "dir=/work" in seen["query"]
-    assert "env=A%3D1" in seen["query"] or "env=A=1" in seen["query"]
+    # Env vars travel through a sourced file, never the exec URL query string.
+    assert "env=" not in seen["query"]
+    env_writes = [c for p, c in seen.get("writes", []) if "/reusecode-env-" in p]
+    assert env_writes and b"export A=1" in env_writes[0]
+    assert any("/reusecode-env-" in p for p in seen.get("deletes", []))
     assert seen["auth"] == "Bearer test-token"
     await client.aclose()
 
@@ -274,3 +291,79 @@ async def test_discover_github_gateway_mocked():
 async def test_discover_github_gateway_non200():
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(403)))
     assert await discover_github_gateway(http) is None
+
+
+# ---------------------------------------------------------------------------
+# checkpoints
+# ---------------------------------------------------------------------------
+_CHECKPOINTS = [
+    {"id": "cp_old", "create_time": "2026-01-01T00:00:00Z", "comment": "old"},
+    {"id": "cp_new", "create_time": "2026-01-02T00:00:00Z", "comment": None},
+]
+
+
+def _checkpoint_handler(seen: dict | None = None):
+    state = {"created": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/checkpoints"):
+            items = list(_CHECKPOINTS)
+            if state["created"]:
+                items.append({"id": "cp_fresh", "create_time": "2026-01-03T00:00:00Z", "comment": "snap"})
+            return httpx.Response(200, json=items)
+        if request.method == "POST" and path.endswith("/checkpoint"):
+            state["created"] = True
+            if seen is not None:
+                seen["checkpoint_body"] = json.loads(request.content or b"{}")
+            return httpx.Response(200, content=b'{"type":"info","data":"ok"}\n')
+        if request.method == "GET" and "/checkpoints/" in path:
+            return httpx.Response(200, json=_CHECKPOINTS[0])
+        if request.method == "POST" and path.endswith("/restore"):
+            if seen is not None:
+                seen["restored"] = path
+            return httpx.Response(200, content=b'{"type":"info","data":"done"}\n')
+        return httpx.Response(404)
+
+    return handler
+
+
+async def test_create_checkpoint_returns_new_id():
+    seen = {}
+    client = _client(_checkpoint_handler(seen))
+    checkpoint_id = await client.create_checkpoint("s", comment="before-run")
+    assert checkpoint_id == "cp_fresh"
+    assert seen["checkpoint_body"] == {"comment": "before-run"}
+    await client.aclose()
+
+
+async def test_list_and_get_checkpoint():
+    client = _client(_checkpoint_handler())
+    checkpoints = await client.list_checkpoints("s")
+    assert [c.id for c in checkpoints] == ["cp_old", "cp_new"]
+    one = await client.get_checkpoint("s", "cp_old")
+    assert one is not None and one.comment == "old"
+    await client.aclose()
+
+
+async def test_restore_checkpoint_posts_to_restore_endpoint():
+    seen = {}
+    client = _client(_checkpoint_handler(seen))
+    await client.restore_checkpoint("s", "cp_old")
+    assert seen["restored"].endswith("/checkpoints/cp_old/restore")
+    await client.aclose()
+
+
+async def test_set_url_auth_puts_url_settings():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT" and request.url.path == "/v1/sprites/s1":
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"name": "s1"})
+        return httpx.Response(404)
+
+    client = _client(handler)
+    await client.set_url_auth("s1", "public")
+    assert seen["body"] == {"url_settings": {"auth": "public"}}
+    await client.aclose()
