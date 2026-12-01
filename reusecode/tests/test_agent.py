@@ -64,7 +64,7 @@ async def test_plan_only_run_skips_implementation(agent):
 
 
 async def test_run_persists_memory_and_plan(agent, workspace):
-    report = await agent.run(IDEA, implement=False)
+    await agent.run(IDEA, implement=False)
 
     assert (workspace.root / "REUSE_PLAN.md").is_file()
     assert (workspace.analysis_dir / "requirements.json").is_file()

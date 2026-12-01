@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hmac
 import json
 import os
 import re
@@ -308,7 +307,12 @@ def _chat_lock(session_id: str) -> threading.Lock:
         return lock
 
 
-async def _run_sprite_agent(message: str, message_history: str = "", session_id: str = "") -> dict:
+async def _run_sprite_agent(
+    message: str,
+    message_history: str = "",
+    session_id: str = "",
+    workspace_ref: dict | None = None,
+) -> dict:
     """Run one LLM coding-agent turn inside the configured Sprite."""
     from .sprites import SpritesError
 
@@ -319,6 +323,18 @@ async def _run_sprite_agent(message: str, message_history: str = "", session_id:
             "REUSECODE_LLM_API_KEY) as a Fly Machine secret, or set "
             "REUSECODE_LLM_BASE_URL to a Sprites connector gateway URL."
         )
+
+    # Forward Gemini connector overrides too: when set, the Sprite-side agent
+    # can prefer the Gemini Sprites Connector gateway over the LLM endpoint.
+    if settings.gemini_gateway_url:
+        _llm_extra = {"REUSECODE_GEMINI_GATEWAY_URL": settings.gemini_gateway_url}
+    elif os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
+        _llm_extra = {
+            "GOOGLE_API_KEY": os.environ.get("GOOGLE_API_KEY")
+            or os.environ.get("GEMINI_API_KEY", "")
+        }
+    else:
+        _llm_extra = {}
 
     slug = _session_slug(session_id)
     client = _sprites_client()
@@ -340,11 +356,13 @@ async def _run_sprite_agent(message: str, message_history: str = "", session_id:
             ["bash", "-c", script],
             env={
                 **_llm_env(settings),
+                **_llm_extra,
                 "REUSECODE_CHAT_REQUEST": json.dumps(
                     {
                         "message": message,
                         "message_history": message_history,
                         "session_id": slug,
+                        "workspace_ref": workspace_ref,
                     },
                     separators=(",", ":"),
                 ),
@@ -480,7 +498,14 @@ async def _warm_sprite() -> dict:
 
 
 def _cmd_agent_chat(_args: argparse.Namespace) -> int:
-    """Run one LLM coding-agent turn inside a Sprite."""
+    """Run one LLM coding-agent turn inside a Sprite.
+
+    Model access precedence:
+    1. REUSECODE_LLM_API_KEY / NVIDIA_API_KEY / OPENAI_API_KEY, or
+       REUSECODE_LLM_BASE_URL pointing at a connector gateway.
+    2. Gemini Sprites Connector — REUSECODE_GEMINI_GATEWAY_URL, auto-discovery
+       via /v1/gateway/list inside the Sprite, or GOOGLE_API_KEY fallback.
+    """
     from .agent import ReuseCodeAgent, build_agent
     from .sprites import SpritesError
 
@@ -488,13 +513,58 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
     message = str(request.get("message", "")).strip()
     if not message:
         raise SpritesError("chat message is required")
-    if not _llm_configured():
-        raise SpritesError(
-            "REUSECODE_LLM_API_KEY (or NVIDIA_API_KEY / OPENAI_API_KEY), or "
-            "REUSECODE_LLM_BASE_URL for a connector gateway, is required"
-        )
 
     session_id = _session_slug(str(request.get("session_id") or ""))
+
+    # Gemini connector fallback: only consulted when no OpenAI-compatible
+    # endpoint/key is configured.
+    provider = None
+    gemini_model: str | None = None
+    if not _llm_configured():
+        gemini_gateway_url = os.environ.get("REUSECODE_GEMINI_GATEWAY_URL", "").strip()
+        google_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+
+        if not gemini_gateway_url and not google_key:
+            async def _discover_gemini() -> str:
+                import httpx
+                from .connectors.gateway import GATEWAY_LIST_URL, _extract_connector_gateway
+                async with httpx.AsyncClient(timeout=15.0) as http:
+                    try:
+                        resp = await http.get(GATEWAY_LIST_URL, headers={"Accept": "application/json"})
+                        if resp.status_code == 200:
+                            payload = resp.json()
+                            for name in ("gemini", "google", "google-gemini", "ai-gemini"):
+                                url = _extract_connector_gateway(payload, name)
+                                if url:
+                                    return url
+                    except Exception:
+                        pass
+                return ""
+            gemini_gateway_url = asyncio.run(_discover_gemini())
+
+        if gemini_gateway_url:
+            import google.genai as genai
+            from google.genai.types import HttpOptions
+            from pydantic_ai.providers.google import GoogleProvider
+
+            _genai_client = genai.Client(
+                api_key="sprites-connector",
+                http_options=HttpOptions(base_url=gemini_gateway_url + "/v1beta"),
+            )
+            provider = GoogleProvider(client=_genai_client)
+        elif not google_key:
+            raise SpritesError(
+                "No model access configured. Add NVIDIA_API_KEY (or "
+                "OPENAI_API_KEY / REUSECODE_LLM_API_KEY) or REUSECODE_LLM_BASE_URL "
+                "as a Fly Machine secret, grant the Gemini Sprites Connector to "
+                "this Sprite, or set GOOGLE_API_KEY."
+            )
+        # On the Gemini path the default model spec is NVIDIA-specific, so pin
+        # a Gemini model unless the user explicitly configured a google: spec.
+        _settings_now = Settings.from_env()
+        _spec = (_settings_now.agent_model or "").strip() or _settings_now.model_name
+        if not _spec.startswith("google:"):
+            gemini_model = "google:gemini-2.0-flash"
 
     async def _run() -> dict:
         from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -517,13 +587,26 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                 if history_raw and history_raw != "[]"
                 else None
             )
-            agent = build_agent()
+            workspace_ref_data = request.get("workspace_ref")
+            workspace_kwarg: dict = {}
+            if workspace_ref_data and isinstance(workspace_ref_data, dict):
+                try:
+                    from pydantic_ai.workspaces import WorkspaceRef
+
+                    workspace_kwarg["workspace"] = WorkspaceRef(**workspace_ref_data)
+                except Exception:
+                    pass
+            agent = build_agent(model=gemini_model, provider=provider)
             limits = UsageLimits(
                 request_limit=settings.agent_request_limit or None,
                 tool_calls_limit=settings.agent_tool_call_limit or None,
             )
             result = await agent.run(
-                message, deps=deps, message_history=history, usage_limits=limits
+                message,
+                deps=deps,
+                message_history=history,
+                usage_limits=limits,
+                **workspace_kwarg,
             )
             tool_calls: list[str] = []
             for model_message in result.new_messages():
@@ -532,10 +615,10 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                         name = getattr(part, "tool_name", "")
                         if name and name not in tool_calls:
                             tool_calls.append(name)
-            response = str(result.output)
+            response_text = str(result.output)
             try:
                 deps.store.save_chat_turn(session_id, "user", message)
-                deps.store.save_chat_turn(session_id, "assistant", response)
+                deps.store.save_chat_turn(session_id, "assistant", response_text)
                 full_history = result.all_messages_json().decode("utf-8")
                 deps.store.save_message_history(
                     session_id,
@@ -546,11 +629,18 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                 _update_session_index(session_id, message[:48])
             except Exception:
                 pass  # transcript persistence must never break a chat turn
-            return {
-                "response": response,
+            workspace_ref = getattr(getattr(result, "workspace", None), "ref", None)
+            response: dict = {
+                "response": response_text,
                 "message_history": result.all_messages_json().decode("utf-8"),
                 "tool_calls": tool_calls,
             }
+            if workspace_ref is not None:
+                response["workspace_ref"] = {
+                    "provider": getattr(workspace_ref, "provider", "sprites"),
+                    "id": getattr(workspace_ref, "id", str(workspace_ref)),
+                }
+            return response
         finally:
             await deps.aclose()
 
@@ -723,11 +813,13 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
     return asyncio.run(_interactive())
 
 
-def _serve_deterministic(host: str, port: int) -> int:
-    """Serve the browser chat and authenticated JSON API over the pipeline."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+def _make_handler(page: str):
+    """Build the request handler that serves the page and JSON API.
 
-    page = _CHAT_PAGE
+    Kept separate from :func:`_serve_deterministic` so tests can drive it with
+    an ephemeral server without blocking on ``serve_forever``.
+    """
+    from http.server import BaseHTTPRequestHandler
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, content_type: str) -> None:
@@ -738,9 +830,11 @@ def _serve_deterministic(host: str, port: int) -> int:
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in {"/", "/index.html"}:
+            # Strip any query string so /?  and / both serve the page.
+            path = self.path.split("?", 1)[0]
+            if path in {"/", "/index.html"}:
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
-            elif self.path == "/healthz":
+            elif path == "/healthz":
                 self._send(200, b'{"status":"ok"}', "application/json")
             elif self.path == "/api/sessions":
                 try:
@@ -768,11 +862,15 @@ def _serve_deterministic(host: str, port: int) -> int:
 
             origin = self.headers.get("Origin", "")
             host = self.headers.get("Host", "")
+            # Fly.io's proxy strips Sec-Fetch-* headers, so we cannot rely on
+            # Sec-Fetch-Site for same-origin enforcement. Matching Origin against
+            # Host is sufficient: the browser always sends Origin on cross-origin
+            # POST requests, and same-origin fetches match the page's host.
+            # /api/run is unauthenticated (deterministic pipeline, no secrets).
             same_origin_browser = (
                 self.path == "/api/chat"
                 and bool(host)
                 and origin in {f"https://{host}", f"http://{host}"}
-                and self.headers.get("Sec-Fetch-Site") == "same-origin"
             )
             if self.path == "/api/chat" and not same_origin_browser:
                 self._send(401, b'{"error":"same-origin browser request required"}', "application/json")
@@ -828,6 +926,10 @@ def _serve_deterministic(host: str, port: int) -> int:
                 self._send(400, b'{"error":"session_id must be a string under 200 characters"}', "application/json")
                 return
             session_id = _session_slug(session_id)
+            workspace_ref = payload.get("workspace_ref")
+            if workspace_ref is not None and not isinstance(workspace_ref, dict):
+                self._send(400, b'{"error":"workspace_ref must be an object"}', "application/json")
+                return
 
             # The browser chat is a real multi-turn coding agent. The model and
             # all coding tools run inside the Sprite; Fly keeps the API key in
@@ -862,7 +964,9 @@ def _serve_deterministic(host: str, port: int) -> int:
                 heartbeat_thread.start()
                 try:
                     with _chat_lock(session_id):
-                        result = asyncio.run(_run_sprite_agent(message, history, session_id))
+                        result = asyncio.run(
+                            _run_sprite_agent(message, history, session_id, workspace_ref)
+                        )
                 finally:
                     heartbeat_stop.set()
                     heartbeat_thread.join(timeout=1)
@@ -875,7 +979,14 @@ def _serve_deterministic(host: str, port: int) -> int:
         def log_message(self, *args: object) -> None:  # keep the console quiet
             return
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    return Handler
+
+
+def _serve_deterministic(host: str, port: int) -> int:
+    """Serve the browser chat and authenticated JSON API over the pipeline."""
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer((host, port), _make_handler(_CHAT_PAGE))
     print(f"ReuseCode web service running at http://{host}:{port} (Ctrl+C to stop)")
     try:
         server.serve_forever()
@@ -892,9 +1003,16 @@ def _cmd_web(args: argparse.Namespace) -> int:
         try:
             import uvicorn  # noqa: F401
 
-            from .agent import build_agent
+            from .agent import build_agent, build_sprite_agent
 
-            agent = build_agent()
+            settings = _settings()
+            if settings.sprite_token:
+                # Harness path: the agent runs here (the controller) while
+                # Coder's shell/file tools run in a Fly.io Sprite supplied by
+                # SpritesSandbox (see pydantic-ai harness docs).
+                agent = build_sprite_agent(settings=settings)
+            else:
+                agent = build_agent(settings=settings)
             app = agent.to_web()
         except Exception as exc:  # pragma: no cover - depends on optional deps
             if engine == "pydantic-ai":
@@ -902,7 +1020,6 @@ def _cmd_web(args: argparse.Namespace) -> int:
                 return 1
             print(f"[info] Pydantic AI web UI unavailable ({exc}); using the built-in chat interface.")
         else:
-            import uvicorn
 
             print(f"ReuseCode (Pydantic AI web UI) running at http://{args.host}:{args.port}")
             uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -1143,6 +1260,28 @@ def _cmd_sprite_run(args: argparse.Namespace) -> int:
     return asyncio.run(_run())
 
 
+def _cmd_sprite_destroy(args: argparse.Namespace) -> int:
+    """Delete the Sprite so it stops billing.
+
+    Sprites have no lifetime limit: an idle Sprite sleeps but keeps its files
+    and packages, and is billed for storage until it is deleted. Deleting is
+    safe to re-run - destroying a Sprite that does not exist is a no-op.
+    """
+    settings = _settings()
+    client = _sprites_client()
+    name = args.name or settings.sprite_name
+
+    async def _destroy():
+        try:
+            await client.delete_sprite(name)
+        finally:
+            await client.aclose()
+
+    asyncio.run(_destroy())
+    print(f"[sprite] destroyed {name}")
+    return 0
+
+
 def _settings():
     from .config import Settings
 
@@ -1216,6 +1355,10 @@ def build_parser() -> argparse.ArgumentParser:
     push.add_argument("--remote", default=None, help="remote dir (default: /work/reusecode)")
     push.set_defaults(func=_cmd_sprite_push)
 
+    destroy = sprite_sub.add_parser("destroy", help="delete the Sprite (stops billing; safe to re-run)")
+    destroy.add_argument("--name", default=None, help="sprite name (default: REUSECODE_SPRITE_NAME or 'reusecode')")
+    destroy.set_defaults(func=_cmd_sprite_destroy)
+
     execp = sprite_sub.add_parser("exec", help="run a command inside the Sprite")
     execp.add_argument("command", nargs=argparse.REMAINDER, help="command and args, e.g. -- ls -la /work")
     execp.add_argument("--name", default=None)
@@ -1261,6 +1404,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cli(argv: list[str] | None = None) -> int:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     _configure_env(args)
@@ -1268,8 +1416,8 @@ def cli(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except Exception as exc:
         # Surface Sprites/connector failures cleanly instead of a traceback.
-        from .sprites import SpritesError
         from .connectors.github import ConnectorError
+        from .sprites import SpritesError
 
         if isinstance(exc, (SpritesError, ConnectorError)):
             print(f"error: {exc}", file=sys.stderr)

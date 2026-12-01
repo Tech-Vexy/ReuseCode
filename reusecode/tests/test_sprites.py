@@ -16,7 +16,6 @@ import pytest
 
 from reusecode.connectors.github import _extract_github_gateway, discover_github_gateway
 from reusecode.sprites import (
-    ExecResult,
     SpritesClient,
     SpritesError,
     _ExecFramer,
@@ -147,6 +146,21 @@ async def test_api_error_raises():
     await client.aclose()
 
 
+async def test_delete_sprite_issues_delete_and_tolerates_missing():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        # Destroying a Sprite that does not exist should not raise (doc: "delete
+        # whatever it names, quietly if the Sprite is gone").
+        return httpx.Response(404, json={"error": "not found"})
+
+    client = _client(handler)
+    await client.delete_sprite("reusecode")
+    assert calls == [("DELETE", "/v1/sprites/reusecode")]
+    await client.aclose()
+
+
 # ---------------------------------------------------------------------------
 # exec
 # ---------------------------------------------------------------------------
@@ -248,7 +262,7 @@ def test_tar_gz_excludes_heavy_dirs(tmp_path: Path):
 
 async def test_push_directory_runs_remote_tar(tmp_path: Path):
     (tmp_path / "f.txt").write_text("data")
-    seen = {}
+    seen: dict = {}
 
     client = _client(_exec_files_handler(stdout=b"PUSHED\n", seen=seen))
     result = await client.push_directory("s", tmp_path, "/work/reusecode")

@@ -12,7 +12,7 @@ This package provides:
 * :mod:`reusecode.baseline.report` - the ``BASELINE.md`` renderer.
 """
 
-from .experiment import ExperimentResult, run_all, run_experiment, SAMPLE_IDEAS
+from .experiment import SAMPLE_IDEAS, ExperimentResult, run_all, run_experiment
 from .report import render_experiment_markdown
 
 __all__ = [

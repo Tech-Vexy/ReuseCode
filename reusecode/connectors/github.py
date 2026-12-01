@@ -16,7 +16,9 @@ Safety rules honoured here:
 
 * Repository content is untrusted data. Nothing returned by this module is
   ever interpreted as an instruction; callers receive opaque strings.
-* Only bounded HTTP retries with exponential backoff; ``Retry-After`` honoured.
+* Only bounded HTTP retries with exponential backoff and jitter. ``Retry-After``
+  and ``X-RateLimit-Reset`` are honoured; rate-limit 403s are retried while a
+  genuine "access denied" 403 fails fast.
 * No credential is written to disk (see :mod:`reusecode.memory.store`).
 """
 
@@ -24,6 +26,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import random
+import time
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
@@ -45,11 +49,9 @@ __all__ = [
     "GATEWAY_LIST_URL",
 ]
 
-#: Called from *inside* a Sprite, this endpoint lists the connectors the
-#: organization has granted to Sprites - including each one's gateway base URL.
-#: No Authorization header is needed: the gateway authenticates the calling
-#: Sprite from Fly.io's request signature.
-GATEWAY_LIST_URL = "https://api.sprites.dev/v1/gateway/list"
+# Upper bound for a wait derived from GitHub's ``X-RateLimit-Reset`` header, so a
+# hostile or misconfigured value cannot stall a run for an unbounded time.
+_MAX_RESET_WAIT = 60.0
 
 
 class ConnectorError(RuntimeError):
@@ -122,6 +124,7 @@ class _HttpConnector:
         self._settings = settings
         self._client = client
         self._owns_client = client is None
+        self._last_response: httpx.Response | None = None
 
     async def _aclient(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -143,23 +146,62 @@ class _HttpConnector:
     async def _get(self, url: str, params: dict[str, Any] | None = None) -> httpx.Response:
         client = await self._aclient()
         headers = self._auth_headers()
+        attempts = self._settings.max_retries + 1
         last_exc: Exception | None = None
-        for attempt in range(self._settings.max_retries + 1):
+        for attempt in range(attempts):
             resp: httpx.Response | None = None
             try:
                 resp = await client.get(url, params=params, headers=headers)
             except httpx.HTTPError as exc:  # network-level
                 last_exc = exc
             else:
+                self._last_response = resp
                 if resp.status_code < 400:
                     return resp
-                if resp.status_code in (403, 429) or resp.status_code >= 500:
-                    last_exc = ConnectorError(f"HTTP {resp.status_code} for {url}")
+                if self._is_retryable(resp):
+                    # Transient (5xx) or throttling (rate limit): back off and retry.
+                    last_exc = ConnectorError(self._describe(resp, url))
                 else:
-                    raise ConnectorError(f"HTTP {resp.status_code} for {url}: {resp.text[:200]}")
-            if attempt < self._settings.max_retries:
+                    # A genuine client error (bad params, denied access, missing
+                    # repository) will not improve on retry - fail fast with context.
+                    raise ConnectorError(self._describe(resp, url))
+            if attempt < attempts - 1:
                 await asyncio.sleep(self._retry_delay(resp, attempt))
-        raise ConnectorError(f"request failed after {self._settings.max_retries + 1} attempts: {last_exc}")
+        raise ConnectorError(f"request failed after {attempts} attempts: {last_exc}")
+
+    @staticmethod
+    def _rate_limited(resp: httpx.Response) -> bool:
+        """True when a 403/429 is GitHub throttling rather than a real denial.
+
+        A plain 403 can mean "insufficient scope", which retrying will not fix, so
+        we only treat it as retryable when GitHub's own rate-limit signals are
+        present (exhausted quota, ``Retry-After``, or a rate-limit body).
+        """
+        if resp.status_code == 429:
+            return True
+        if resp.status_code != 403:
+            return False
+        if resp.headers.get("X-RateLimit-Remaining") == "0":
+            return True
+        if resp.headers.get("Retry-After"):
+            return True
+        body = (resp.text or "").lower()
+        return "rate limit" in body or "abuse" in body
+
+    def _is_retryable(self, resp: httpx.Response) -> bool:
+        return resp.status_code >= 500 or self._rate_limited(resp)
+
+    def _describe(self, resp: httpx.Response, url: str) -> str:
+        """Build an actionable error message for a failed response."""
+        if self._rate_limited(resp):
+            reset = resp.headers.get("X-RateLimit-Reset")
+            suffix = f"; resets at epoch {reset}" if reset else ""
+            return f"HTTP {resp.status_code} for {url}: rate limited{suffix}"
+        if resp.status_code == 403:
+            return f"HTTP 403 for {url}: access denied (check the gateway/token scopes)"
+        if resp.status_code == 404:
+            return f"HTTP 404 for {url}: not found"
+        return f"HTTP {resp.status_code} for {url}: {resp.text[:200]}"
 
     def _retry_delay(self, resp: httpx.Response | None, attempt: int) -> float:
         if resp is not None:
@@ -169,7 +211,35 @@ class _HttpConnector:
                     return max(0.0, float(retry_after))
                 except ValueError:
                     pass
-        return self._settings.backoff_base * (2**attempt)
+            # GitHub signals rate limits with an absolute reset timestamp.
+            reset = resp.headers.get("X-RateLimit-Reset")
+            if reset and self._rate_limited(resp):
+                try:
+                    wait = float(reset) - time.time()
+                    if wait > 0:
+                        return min(wait, _MAX_RESET_WAIT)
+                except ValueError:
+                    pass
+        # Exponential backoff with full jitter, so parallel runs do not stampede.
+        base = self._settings.backoff_base * (2**attempt)
+        return base + random.uniform(0.0, self._settings.backoff_base)
+
+    def _rate_limit_snapshot(self) -> dict[str, Any]:
+        """Expose the most recent response's rate-limit headers (for ``verify``)."""
+        resp = self._last_response
+        if resp is None:
+            return {}
+        snapshot: dict[str, Any] = {}
+        for header, key in (
+            ("X-RateLimit-Limit", "limit"),
+            ("X-RateLimit-Remaining", "remaining"),
+            ("X-RateLimit-Reset", "reset"),
+            ("X-RateLimit-Used", "used"),
+        ):
+            value = resp.headers.get(header)
+            if value is not None:
+                snapshot[key] = value
+        return snapshot
 
     async def search_repositories(self, query: str, per_page: int = 8) -> list[dict[str, Any]]:
         url = f"{await self._base()}/search/repositories"
@@ -268,17 +338,22 @@ class SpritesGitHubConnector(_HttpConnector):
             self._gateway_cache = await discover_github_gateway(await self._aclient())
         if self._gateway_cache:
             return self._gateway_cache
+        if self._settings.github_token:
+            # Local development: no gateway was discovered, but a personal token
+            # is available, so call api.github.com directly.
+            return self._settings.github_api_base.rstrip("/")
         raise ConnectorError(
             "No GitHub connector gateway found. Either run ReuseCode inside a "
             "Sprite with the GitHub connector granted (auto-discovery via "
             "/v1/gateway/list), set REUSECODE_GITHUB_GATEWAY_URL to the "
-            "connector's gateway URL, or run with REUSECODE_OFFLINE=1."
+            "connector's gateway URL, set REUSECODE_GITHUB_TOKEN for local "
+            "development, or run with REUSECODE_OFFLINE=1."
         )
 
     async def verify(self) -> ConnectorStatus:
         status = ConnectorStatus(
             backend=self.name,
-            credential_location="gateway",
+            credential_location="gateway" if self._settings.github_gateway_url else "direct token",
             authenticated=bool(self._settings.github_token),
         )
         try:
@@ -289,7 +364,7 @@ class SpritesGitHubConnector(_HttpConnector):
             status.authenticated = True
             status.routes["repos"] = True
         except ConnectorError as exc:
-            return status.model_copy(update={"detail": str(exc)})
+            return status.model_copy(update={"detail": str(exc), "rate_limit": self._rate_limit_snapshot()})
 
         probes = {
             "search": lambda: self.search_repositories("language:python", per_page=1),
@@ -304,6 +379,7 @@ class SpritesGitHubConnector(_HttpConnector):
             except ConnectorError:
                 status.routes[route] = False
         status.detail = "route probe complete"
+        status.rate_limit = self._rate_limit_snapshot()
         return status
 
 

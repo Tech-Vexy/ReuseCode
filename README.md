@@ -1,5 +1,7 @@
 # ReuseCode
 
+[![CI](https://github.com/Tech-Vexy/ReuseCode/actions/workflows/ci.yml/badge.svg)](https://github.com/Tech-Vexy/ReuseCode/actions/workflows/ci.yml)
+
 > Stop generating what already exists. Find it, understand it, reuse it, and build only what is missing.
 
 ReuseCode is a **reuse-first software engineering agent**. Given a natural-language
@@ -85,6 +87,17 @@ The chat agent researches GitHub before implementation and keeps the complete
 conversation in the browser session. Ask it to compare or plan first; tell it
 when you want it to clone a selected foundation and change code.
 
+The page has two actions:
+
+* **Send** runs a multi-turn Gemini turn through the Sprite (`POST /api/chat`,
+  streamed as Server-Sent Events). Replies render lightweight Markdown, with
+  fenced code blocks that have a copy button, and the Sprite tools used appear
+  as chips under the message.
+* **Research plan** runs the full discovery-and-evaluation pipeline and renders
+  the resulting report card — verdict, recommended foundation, per-candidate
+  scores with license and per-feature evidence, risks and next steps
+  (`POST /api/run`, the deterministic report as JSON).
+
 From a coding agent or another service, send:
 
 ```bash
@@ -101,10 +114,12 @@ streams its tool activity over Server-Sent Events.
 The optional Pydantic AI web UI is available with
 `reusecode web --engine pydantic-ai` when the `.[agent]` extra is installed.
 
-### Tests
+### Tests, lint and types
 
 ```bash
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q           # fully offline: 100+ tests, no network or credentials
+.venv/bin/ruff check .                  # lint
+.venv/bin/mypy                          # type-check
 ```
 
 ---
@@ -268,6 +283,7 @@ reusecode sprite ensure --public   # create/attach; --public opens the sprite UR
 reusecode sprite push              # upload the source tree only
 reusecode sprite exec -- pwd       # run any command inside the Sprite
 reusecode sprite gateway           # list connectors configured for the org
+reusecode sprite destroy           # delete the Sprite (stops billing; safe to re-run)
 ```
 
 ### Checkpoints — rewind the Sprite filesystem
@@ -288,6 +304,56 @@ reusecode sprite checkpoint restore <id> --yes  # non-interactive rewind
 Restoring rewinds the **entire** filesystem — including `/work` workspaces,
 cloned repos and chat memory — back to the snapshot. Checkpoints persist on
 the Sprite's durable disk and bill as storage only for blocks written.
+
+A Sprite has **no lifetime limit**: when idle it sleeps, but keeps its files and
+installed packages, and its storage is billed until it is deleted. Commands run
+with `reusecode sprite exec`/`sprite run` are stopped best-effort on timeout or
+cancellation, and a process that holds stdout/stderr open would keep the call
+waiting - background work should be registered as a Sprite service instead.
+When you are finished, run `reusecode sprite destroy` to release the Sprite
+(deleting one that is already gone is a no-op).
+
+### Pydantic AI Harness capabilities (SpritesSandbox + Coder)
+
+The conversational agent can also be built on the official
+[Pydantic AI Harness Sprites sandbox](https://ai.pydantic.dev/harness/sprites-sandbox/).
+`build_sprite_agent()` composes three capabilities:
+
+- `SpritesSandbox` supplies a persistent Fly.io Sprite as the run's workspace,
+  so every shell and file tool runs in the Sprite (via `ctx.workspace`) instead
+  of on this machine. It authenticates with `SPRITE_TOKEN`. Pass `client=` (a
+  `sprites.AsyncSpritesClient`) to share one connection across runs on the same
+  event loop.
+- `Coder` contributes the shell and file tools (`shell`, `read_file`,
+  `write_file`, `edit_file`, `list_files`, `grep`) that operate on that
+  workspace. `repo_context=False` defers Sprite creation to the first tool call.
+- A `Hooks` capability (from `pydantic_ai.capabilities`) deletes the Sprite in
+  an `on_run_error` hook with the correct signature
+  `(ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]`,
+  because a failed run returns no result and the Sprite would otherwise keep
+  billing.
+
+The workspace defaults to `/home/sprite/reusecode` (override with
+`REUSECODE_HARNESS_WORKING_DIR`): Sprites run commands as the non-root `sprite`
+user, whose home is `/home/sprite`. The workspace-level `authority` is `'none'`
+because it holds cloned third-party repositories whose text is untrusted, but
+`path_authority` grants `'operator'` trust to the ReuseCode source directory
+(`REUSECODE_SPRITE_REMOTE_DIR`, default `/work/reusecode`) where only
+application-controlled files live.
+
+**Multi-turn Sprite reuse:** the `done` SSE event from `/api/chat` includes a
+`workspace_ref` field (`{provider, id}`). Pass it back in the next chat request
+body to reattach to the same Sprite without resending the full message history.
+The message history also carries the ref, so either mechanism works.
+
+Requires the `agent` extra, which pulls in `pydantic-ai-harness[coder,sprites]`:
+
+```bash
+pip install "reusecode[agent]"
+```
+
+`reusecode web --engine pydantic-ai` uses this builder automatically when
+`SPRITE_TOKEN` is set, so the browser chat's coding tools run in a Sprite.
 
 ### How the agent is used
 
@@ -414,3 +480,9 @@ setting `SPRITE_TOKEN` and `NVIDIA_API_KEY`, then start
 `reusecode web --engine builtin --host 127.0.0.1 --port 8090`. API calls and the
 browser interface use the Sprite. For direct local research without a Sprite,
 run `reusecode run "<idea>"` instead.
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

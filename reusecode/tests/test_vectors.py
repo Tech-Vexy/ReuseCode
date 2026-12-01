@@ -11,8 +11,8 @@ import pytest
 
 from reusecode.agent import ReuseCodeAgent
 from reusecode.config import Settings, WorkspacePaths
-from reusecode.connectors.github import FixtureGitHubConnector
 from reusecode.connectors.gateway import _extract_connector_gateway, discover_connector_gateway
+from reusecode.connectors.github import FixtureGitHubConnector
 from reusecode.schemas import IdeaSpec, RepoEvaluation
 from reusecode.vectors import (
     PineconeVectorClient,
@@ -35,9 +35,9 @@ GATEWAY_PAYLOAD = {
 
 
 def _settings(**overrides) -> Settings:
-    base = {"offline": True, "vectors_enabled": True}
+    base: dict[str, object] = {"offline": True, "vectors_enabled": True}
     base.update(overrides)
-    return Settings(**base)
+    return Settings(**base)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

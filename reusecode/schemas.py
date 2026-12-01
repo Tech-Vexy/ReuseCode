@@ -8,7 +8,7 @@ never has to guess at structure.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -46,7 +46,7 @@ _EVIDENCE_RANK: dict[str, int] = {"README": 0, "SOURCE": 1, "TEST": 2, "EXECUTIO
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 # ---------------------------------------------------------------------------

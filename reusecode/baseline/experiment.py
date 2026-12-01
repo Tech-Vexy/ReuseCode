@@ -23,8 +23,7 @@ from pydantic import BaseModel
 
 from ..agent import ReuseCodeAgent, parse_pytest_counts
 from ..config import Settings, WorkspacePaths
-from ..discovery.inspection import shallow_inspect_local, _looks_like_test
-from ..discovery.search import decompose_idea
+from ..discovery.inspection import _looks_like_test, shallow_inspect_local
 from ..evaluation.evidence import classify_features
 from ..evaluation.scoring import weighted_coverage
 from ..execution.cloning import reset_dir

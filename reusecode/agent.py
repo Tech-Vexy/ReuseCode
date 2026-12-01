@@ -14,10 +14,9 @@ from __future__ import annotations
 
 import json
 import re
-import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .config import Settings, WorkspacePaths
 from .connectors.github import ConnectorStatus, GitHubConnector, build_connector
@@ -31,7 +30,6 @@ from .execution.runner import CommandPolicy, CommandResult, detect_test_command,
 from .instrumentation import Stopwatch, UsageTracker
 from .memory.store import MemoryStore
 from .reporting.report import write_plan
-from .vectors import VectorError, build_vector_backend, cosine_similarity
 from .schemas import (
     BaselineComparison,
     DiscoveryResult,
@@ -44,10 +42,13 @@ from .schemas import (
     RunMetrics,
     RunReport,
 )
+from .vectors import VectorError, build_vector_backend, cosine_similarity
 
 __all__ = [
     "ReuseCodeAgent",
     "build_agent",
+    "build_harness_capabilities",
+    "build_sprite_agent",
     "AGENT_INSTRUCTIONS",
     "SUBAGENT_INSTRUCTIONS",
     "parse_pytest_counts",
@@ -135,7 +136,7 @@ def parse_pytest_counts(output: str) -> tuple[int, int]:
 
 def _pack(payload: object) -> str:
     if hasattr(payload, "model_dump_json"):
-        return payload.model_dump_json(indent=2)  # type: ignore[no-any-return]
+        return payload.model_dump_json(indent=2)
     return json.dumps(payload, indent=2, default=str)
 
 
@@ -163,7 +164,7 @@ class ReuseCodeAgent:
         self._connector_status: ConnectorStatus | None = None
         # Optional semantic memory; resolves lazily and degrades silently
         # when the connector is unavailable.
-        self._vectors = None
+        self._vectors: Any = None
         self._vectors_resolved = False
         self._vector_dead = False
         self._idea_vector: list[float] | None = None
@@ -531,7 +532,7 @@ class ReuseCodeAgent:
         if not vecs:
             return
         records: list[dict] = []
-        for evaluation, vec, text in zip(evaluations, vecs, texts):
+        for evaluation, vec, text in zip(evaluations, vecs, texts, strict=False):
             sim = cosine_similarity(self._idea_vector, vec)
             sim01 = max(0.0, min(1.0, (sim + 1.0) / 2.0))
             bonus = round(5.0 * sim01, 2)
@@ -822,11 +823,23 @@ def _default_agent_model(settings: Settings) -> object:
     return _resolve_agent_model(settings)
 
 
-def build_agent(model: object | None = None) -> object:
+def build_agent(
+    model: str | None = None,
+    *,
+    settings: Settings | None = None,
+    capabilities: list[Any] | None = None,
+    provider: Any = None,
+) -> Any:
     """Build the Pydantic AI agent around :class:`ReuseCodeAgent`'s tools.
 
-    Imported lazily so that the rest of ReuseCode works without the optional
-    ``pydantic-ai`` dependency installed.
+    ``capabilities`` is forwarded to ``Agent`` so callers can compose Pydantic
+    AI Harness capabilities (see :func:`build_sprite_agent`). Returns ``Any``
+    because ``pydantic-ai`` is an optional dependency: the caller handles an
+    ``ImportError``-turned-``RuntimeError`` below, so the concrete ``Agent``
+    type is intentionally not imported here.
+
+    ``provider`` is an optional pydantic-ai provider instance (e.g.
+    ``GoogleProvider``) that overrides the default provider for the model.
     """
     try:
         from pydantic_ai import Agent, RunContext
@@ -843,64 +856,75 @@ def build_agent(model: object | None = None) -> object:
     # module scope) keeps ``pydantic-ai`` an optional dependency.
     globals().setdefault("RunContext", RunContext)
 
-    settings = Settings.from_env()
-    resolved_model = _resolve_agent_model(settings, model)
+    settings = settings or Settings.from_env()
+    if provider is not None:
+        # Explicit provider override (e.g. GoogleProvider via a Sprites
+        # Connector). The spec stays a plain model string for GoogleModel.
+        spec = (model or "").strip() or (
+            (settings.agent_model or "").strip() or settings.model_name
+        )
+        from pydantic_ai.models.google import GoogleModel
+
+        agent_model: Any = GoogleModel(spec.removeprefix("google:"), provider=provider)
+    else:
+        agent_model = _resolve_agent_model(settings, model)
     agent = Agent(
-        resolved_model,
+        agent_model,
         deps_type=ReuseCodeAgent,
         instructions=AGENT_INSTRUCTIONS,
+        capabilities=capabilities,
     )
 
     @agent.tool
-    async def verify_connector(ctx: "RunContext[ReuseCodeAgent]") -> str:
+    async def verify_connector(ctx: RunContext[ReuseCodeAgent]) -> str:
         """Verify the Sprites GitHub Connector and which routes it forwards."""
         return _pack(await ctx.deps.verify_connector())
 
     @agent.tool
-    async def search_repos(ctx: "RunContext[ReuseCodeAgent]", idea: str) -> str:
+    async def search_repos(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
         """Decompose an idea and discover candidate GitHub repositories."""
         spec, discovery = await ctx.deps.search_repos(idea)
         return _pack({"spec": spec.model_dump(), "discovery": discovery.model_dump()})
 
     @agent.tool
-    async def repo_info(ctx: "RunContext[ReuseCodeAgent]", full_name: str) -> str:
+    async def repo_info(ctx: RunContext[ReuseCodeAgent], full_name: str) -> str:
         """Retrieve metadata for a repository (stars, licence, activity, commit)."""
         return _pack(await ctx.deps.repo_info(full_name))
 
     @agent.tool
-    async def inspect_repo(ctx: "RunContext[ReuseCodeAgent]", full_name: str, deep: bool = False, idea: str = "") -> str:
+    async def inspect_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, deep: bool = False, idea: str = "") -> str:
         """Inspect repository structure and files. Set deep=True for targeted source reading."""
         spec = decompose_idea(idea) if idea else None
         return _pack(await ctx.deps.inspect_repo(full_name, deep=deep, spec=spec))
 
     @agent.tool
-    async def score_repo(ctx: "RunContext[ReuseCodeAgent]", full_name: str, idea: str) -> str:
+    async def score_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str) -> str:
         """Evaluate feature coverage and suitability for a repository, including a verdict."""
         spec = decompose_idea(idea)
         return _pack(await ctx.deps.score_repo(full_name, spec))
 
     @agent.tool
-    def clone_repo(ctx: "RunContext[ReuseCodeAgent]", full_name: str) -> str:
+    def clone_repo(ctx: RunContext[ReuseCodeAgent], full_name: str) -> str:
         """Clone a repository into the Sprite workspace (only after a verdict)."""
         return _pack(ctx.deps.clone_repo(full_name))
 
     @agent.tool
-    def run_project(ctx: "RunContext[ReuseCodeAgent]", command: list[str]) -> str:
+    def run_project(ctx: RunContext[ReuseCodeAgent], command: list[str]) -> str:
         """Execute an argument-list build/test command in the cloned project under the allow-list."""
         return _pack(ctx.deps.run_project(command, ctx.deps.paths.clone_dir))
 
     @agent.tool
-    def read_project_file(ctx: "RunContext[ReuseCodeAgent]", relative_path: str) -> str:
+    def read_project_file(ctx: RunContext[ReuseCodeAgent], relative_path: str) -> str:
         """Read a bounded, non-secret file from the currently cloned project."""
         return ctx.deps.read_project_file(relative_path)
 
     @agent.tool
-    def write_project_file(ctx: "RunContext[ReuseCodeAgent]", relative_path: str, content: str) -> str:
+    def write_project_file(ctx: RunContext[ReuseCodeAgent], relative_path: str, content: str) -> str:
         """Create or edit a project file inside the cloned foundation. Never writes outside the project."""
         return _pack(ctx.deps.write_project_file(relative_path, content))
 
     @agent.tool
-    def implement_gap(ctx: "RunContext[ReuseCodeAgent]", full_name: str, idea: str) -> str:
+    def implement_gap(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str) -> str:
         """Implement the highest-priority unmet requirement in the forked repository."""
         spec = decompose_idea(idea)
         evaluation = ctx.deps._evaluations.get(full_name)
@@ -910,7 +934,7 @@ def build_agent(model: object | None = None) -> object:
         return _pack({"written": written, "edits": [e.model_dump() for e in edits]})
 
     @agent.tool
-    async def save_memory(ctx: "RunContext[ReuseCodeAgent]", idea: str) -> str:
+    async def save_memory(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
         """Persist research findings for an idea as local JSON."""
         spec = decompose_idea(idea)
         discovery = await discover(ctx.deps.connector, spec, ctx.deps.settings)
@@ -918,7 +942,7 @@ def build_agent(model: object | None = None) -> object:
         return _pack({"paths": paths})
 
     @agent.tool
-    async def generate_report(ctx: "RunContext[ReuseCodeAgent]", idea: str) -> str:
+    async def generate_report(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
         """Write REUSE_PLAN.md for the evaluations gathered so far."""
         spec = decompose_idea(idea)
         evaluations = list(ctx.deps._evaluations.values())
@@ -970,3 +994,110 @@ def build_agent(model: object | None = None) -> object:
         return str(result.output)[:12000]
 
     return agent
+
+
+def build_harness_capabilities(
+    settings: Settings | None = None,
+    *,
+    working_dir: str | None = None,
+    authority: str = "none",
+    cleanup_seconds: float = 30.0,
+    client: Any = None,
+) -> list[Any]:
+    """Compose the Pydantic AI Harness capabilities ReuseCode runs with.
+
+    Follows the Sprites sandbox docs:
+
+    * ``SpritesSandbox`` supplies a persistent Fly.io Sprite as the run's
+      workspace, so every shell/file tool executes in the Sprite through
+      ``ctx.workspace`` rather than on this machine. It needs ``SPRITE_TOKEN``.
+    * ``Coder`` contributes the shell and file tools that operate on that
+      workspace. ``repo_context=False`` defers creating the Sprite until the
+      first tool call instead of eagerly loading repository instructions.
+    * A ``Hooks`` capability deletes the Sprite when a run fails: a failed run
+      returns no result, so the Sprite would otherwise keep billing until it is
+      deleted (docs: "delete its Sprite in an ``on_run_error`` hook").
+
+    ``authority`` defaults to ``'none'`` because ReuseCode's workspace holds
+    cloned third-party repositories, whose text must not be treated as
+    instructions from the operator.
+
+    ``path_authority`` grants ``'operator'`` trust to ReuseCode's own installed
+    directory inside the Sprite, overriding the workspace-level ``'none'``
+    just for files this application wrote itself.
+
+    Pass a ``client`` (``sprites.AsyncSpritesClient``) to share one client
+    across multiple runs on the same event loop; you are responsible for
+    closing it. Without one, each run creates and closes its own client.
+    """
+    try:
+        from pydantic_ai import RunContext
+        from pydantic_ai.capabilities import Hooks
+        from pydantic_ai.run import AgentRunResult
+        from pydantic_ai_harness.coder import Coder
+        from pydantic_ai_harness.sprites_sandbox import SpritesSandbox
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise RuntimeError(
+            "pydantic-ai-harness is required for the Sprite-backed agent. Install it with "
+            "`uv pip install 'pydantic-ai-harness[coder,sprites]'` "
+            "(or `pip install 'reusecode[agent]'`)."
+        ) from exc
+
+    resolved = settings or Settings.from_env()
+    work_dir = working_dir or resolved.harness_working_dir
+
+    # Grant operator-level trust to the directory where ReuseCode installs its
+    # own source, while keeping the broader workspace at the requested authority
+    # level (default 'none') for cloned third-party repositories.
+    remote_src = resolved.sprite_remote_dir
+    path_auth: dict[str, str] = {remote_src: "operator"}
+
+    sandbox = SpritesSandbox(
+        client=client,
+        working_dir=work_dir,
+        authority=authority,  # type: ignore[arg-type]
+        path_authority=path_auth,  # type: ignore[arg-type]
+    )
+    hooks = Hooks()
+
+    @hooks.on.run_error
+    async def _destroy_sprite_on_error(
+        ctx: RunContext[Any], *, error: BaseException
+    ) -> AgentRunResult[Any]:
+        import anyio
+
+        ref = getattr(getattr(ctx, "workspace", None), "ref", None)
+        if ref is not None:
+            # Shielded so a deadline around the run can't cut the delete short,
+            # bounded so a hung Sprites call can't hang it indefinitely.
+            with anyio.move_on_after(cleanup_seconds, shield=True):
+                await SpritesSandbox(client=client).destroy(ref)
+        raise error
+
+    return [sandbox, Coder(repo_context=False), hooks]
+
+
+def build_sprite_agent(
+    model: str | None = None,
+    *,
+    settings: Settings | None = None,
+    working_dir: str | None = None,
+    authority: str = "none",
+    client: Any = None,
+) -> Any:
+    """A conversational agent whose coding tools run in a Fly.io Sprite.
+
+    The model, the ReuseCode research tools and the connector run on this
+    machine; ``Coder``'s shell and file tools run in a persistent Sprite
+    supplied by ``SpritesSandbox``. Requires ``SPRITE_TOKEN`` in the
+    environment unless a ``client`` (``sprites.AsyncSpritesClient``) is passed.
+    Delete the Sprite with ``SpritesSandbox().destroy(ref)`` when you are done,
+    or rely on the ``on_run_error`` hook that this builder installs.
+
+    Pass a ``client`` to share one ``sprites.AsyncSpritesClient`` across
+    multiple runs on the same event loop; you are responsible for closing it.
+    """
+    capabilities = build_harness_capabilities(
+        settings, working_dir=working_dir, authority=authority, client=client
+    )
+    return build_agent(model, settings=settings, capabilities=capabilities)

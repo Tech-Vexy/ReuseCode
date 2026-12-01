@@ -161,7 +161,9 @@ def run_command(
         def _decode(value: object) -> str:
             if isinstance(value, bytes):
                 return value.decode("utf-8", "replace")
-            return value or ""
+            if isinstance(value, str):
+                return value
+            return ""
 
         return CommandResult(
             args=args,

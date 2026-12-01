@@ -223,8 +223,24 @@ class Settings(BaseModel):
     sprite_checkpoint: bool = Field(
         default_factory=lambda: os.environ.get("REUSECODE_SPRITE_CHECKPOINT", "1") not in {"0", "false", "no"}
     )
+    # Working directory for the harness-backed agent (SpritesSandbox + Coder).
+    # Sprites run commands as the non-root ``sprite`` user, whose home is
+    # ``/home/sprite``, so it defaults there rather than to ``/work``.
+    harness_working_dir: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_HARNESS_WORKING_DIR", "/home/sprite/reusecode")
+    )
 
-    # --- Pinecone vector memory (optional Sprites Connector) -----------------
+    # --- Gemini Sprites Connector (optional model gateway) -------------------
+    # When set, the agent inside the Sprite calls Gemini through the Connector
+    # gateway instead of directly to generativelanguage.googleapis.com.
+    # The gateway holds the Google API key; the Sprite itself never sees it.
+    # Set via REUSECODE_GEMINI_GATEWAY_URL, or auto-discovered from
+    # /v1/gateway/list when running inside a Sprite.
+    gemini_gateway_url: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_GEMINI_GATEWAY_URL", "").strip()
+    )
+
+    # --- Pinecone vector memory (optional Sprites Connector) ------------------
     # Base URL of the Sprites Pinecone Connector gateway. When unset, discovery
     # via /v1/gateway/list is attempted (works only inside a Sprite). When no
     # connector is available the vector stage is skipped entirely.
@@ -263,5 +279,5 @@ class Settings(BaseModel):
         }
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         return cls()

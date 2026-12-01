@@ -5,8 +5,8 @@ enforces an allow-list, timeouts and a restricted environment. Repository
 content is untrusted: install scripts are scanned before any command runs.
 """
 
-from .runner import CommandPolicy, CommandResult, UnsafeCommandError, run_command
 from .cloning import CloneResult, clone_repository, get_head_sha, materialize_fixture
+from .runner import CommandPolicy, CommandResult, UnsafeCommandError, run_command
 
 __all__ = [
     "CommandPolicy",

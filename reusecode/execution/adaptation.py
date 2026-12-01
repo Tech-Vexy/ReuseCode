@@ -92,14 +92,14 @@ def _reporting_patch(package: str, feature: str, file_paths: list[str]) -> list[
     students_available = _has(file_paths, "students")
 
     auth_import = (
-        f"from .auth import require\n" if auth_available else "def require(role, permission):\n    return None\n\n"
+        "from .auth import require\n" if auth_available else "def require(role, permission):\n    return None\n\n"
     )
     guard = (
-        f'    require(role, "view_reports")'
+        '    require(role, "view_reports")'
         if auth_available
         else "    # No existing RBAC helper was found in the inspected project."
     )
-    db_import = f"from .db import connect\n" if db_available else ""
+    db_import = "from .db import connect\n" if db_available else ""
     if db_available:
         fetch = (
             '    conn = connect(db_path)\n'

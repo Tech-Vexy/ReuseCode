@@ -1,43 +1,69 @@
 # fly.toml — ReuseCode web service on Fly Machines, controlling a Fly Sprite.
 #
-# The Machine hosts the authenticated coding-agent API. Each request is
-# dispatched to the named Sprite, where GitHub connector access is available.
-#
-# Deploy with:
+# Deploy:
 #   fly deploy
-# Change `app` to a globally-unique name before deploying.
 #
-# Required runtime secrets for the web coding agent:
-#   fly secrets set NVIDIA_API_KEY="<nvidia-nim-api-key>" SPRITE_TOKEN="<sprites-api-token>"
-# Optional: REUSECODE_SPRITE_NAME (default: reusecode), REUSECODE_MODEL,
-#           REUSECODE_LLM_BASE_URL (default: https://integrate.api.nvidia.com/v1)
+# ── Required secrets ──────────────────────────────────────────────────────────
+# Set once; Fly injects them as env vars into every Machine restart.
+#
+#   fly secrets set SPRITE_TOKEN="<sprites-api-token>"
+#   fly secrets set NVIDIA_API_KEY="<nvidia-nim-api-key>"
+#
+#   SPRITE_TOKEN      — Sprites control-plane token (Machine → Sprites API).
+#                       Create one at https://sprites.dev/account
+#   NVIDIA_API_KEY    — NVIDIA NIM key for the default OpenAI-compatible model.
+#                       Get one at https://build.nvidia.com
+#
+# ── Model access: Connector (preferred) vs Machine secret (fallback) ──────────
+#
+# Preferred path — a Sprites Connector gateway (key never enters Machine/Sprite)
+#   Point REUSECODE_LLM_BASE_URL at the connector gateway URL; credentials are
+#   attached in flight, so no model API key secret is needed.
+#
+# Fallback path — direct Machine secret (local dev or Connector not configured)
+#   fly secrets set NVIDIA_API_KEY="<nvidia-nim-api-key>"
+#   The Machine reads the key and forwards it into the Sprite per exec call.
+#
+# ── Plain config (non-sensitive defaults) ─────────────────────────────────────
+# Variables in [env] are visible in `fly config show`. Never put secrets here.
+# A `fly secrets set` for the same key name overrides these at runtime.
 
 app = "reusecode"
 primary_region = "iad"
 
 [build]
-  # Build from the Dockerfile in the repository root.
   dockerfile = "Dockerfile"
 
 [env]
-  # Documented runtime workspace inside the machine.
+  # Workspace root inside the Machine (not the Sprite).
   REUSECODE_ROOT = "/work"
+
+  # Default Pydantic AI model identifier (NVIDIA NIM via OpenAI-compatible API).
   REUSECODE_MODEL = "nvidia:meta/llama-3.3-70b-instruct"
 
-[http_service]
-  # The container binds 0.0.0.0:8080; Fly proxies public HTTPS to this port.
-  internal_port = 8080
-  force_https = true
-  # Scale to zero when idle and start on demand.
-  auto_stop_machines = "stop"
-  auto_start_machines = true
-  min_machines_running = 0
-  processes = ["app"]
+  # Sprite name that the controller provisions and targets.
+  REUSECODE_SPRITE_NAME = "reusecode"
 
-  # Health check for the web service.
+  # Working directory inside the Sprite for the harness-backed agent.
+  REUSECODE_HARNESS_WORKING_DIR = "/home/sprite/reusecode"
+
+  # Remote directory the controller pushes the source tree into.
+  REUSECODE_SPRITE_REMOTE_DIR = "/work/reusecode"
+
+[http_service]
+  internal_port        = 8080
+  force_https          = true
+  auto_stop_machines   = "suspend"
+  auto_start_machines  = true
+  min_machines_running = 0
+
   [[http_service.checks]]
-    interval = "30s"
-    timeout = "5s"
-    grace_period = "10s"
-    method = "GET"
-    path = "/healthz"
+    interval     = "30s"
+    timeout      = "5s"
+    grace_period = "15s"
+    method       = "GET"
+    path         = "/healthz"
+
+[[vm]]
+  size   = "shared-cpu-1x"
+  memory = "512mb"
