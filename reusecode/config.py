@@ -162,7 +162,7 @@ class Settings(BaseModel):
     # OpenAI-compatible endpoint; override REUSECODE_MODEL for another model
     # (e.g. "openai:gpt-4o", "anthropic:claude-...").
     model_name: str = Field(
-        default_factory=lambda: os.environ.get("REUSECODE_MODEL", "nvidia:meta/llama-3.3-70b-instruct")
+        default_factory=lambda: os.environ.get("REUSECODE_MODEL", "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b")
     )
     # OpenAI-compatible chat endpoint used for "nvidia:"/unprefixed model
     # specs. Defaults to NVIDIA NIM. "openai:"-prefixed specs always use

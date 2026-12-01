@@ -228,8 +228,17 @@ Set these values as Fly Machine secrets. `NVIDIA_API_KEY` is the model API
 credential for the OpenAI-compatible endpoint (NVIDIA NIM by default), and
 `SPRITE_TOKEN` lets the controller invoke the Sprite.
 The browser page does not prompt for or store any API token. The default model is
-`nvidia:meta/llama-3.3-70b-instruct`; `REUSECODE_MODEL` can select another model
+`nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b`; `REUSECODE_MODEL` can select another model
 and `REUSECODE_LLM_BASE_URL` another OpenAI-compatible endpoint.
+
+The curated NVIDIA NIM roster (all support tool calling and long context):
+
+| `REUSECODE_MODEL` value | Model |
+| --- | --- |
+| `nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b` | Nemotron 3.5 Super VL 120B (default) |
+| `nvidia:moonshotai/kimi-k3.1-pro` | Kimi K3.1 Pro (1M ctx, agentic coding) |
+| `nvidia:minimaxai/minimax-m3.1-flash` | MiniMax M3.1 Flash |
+| `nvidia:z-ai/glm-5.3-flash` | GLM-5.3 Flash |
 
 ```bash
 fly secrets set NVIDIA_API_KEY="<NVIDIA NIM API key>" SPRITE_TOKEN="<Sprites API token>" --app reusecode
@@ -249,7 +258,7 @@ NVIDIA NIM), then point the agent at the connector's gateway URL:
 
 ```bash
 fly secrets set REUSECODE_LLM_BASE_URL="https://api.sprites.dev/v1/gateway/<provider>/<id>" \
-              REUSECODE_MODEL="meta/llama-3.3-70b-instruct" \
+              REUSECODE_MODEL="nvidia/nemotron-3.5-super-vl-120b-a12b" \
               SPRITE_TOKEN="<Sprites API token>" --app reusecode
 ```
 

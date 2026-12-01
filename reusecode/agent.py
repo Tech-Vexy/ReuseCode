@@ -807,7 +807,7 @@ def _resolve_agent_model(settings: Settings, override: object | None = None) -> 
         ) from exc
 
     return OpenAIChatModel(
-        name or "meta/llama-3.3-70b-instruct",
+        name or "nvidia/nemotron-3.5-super-vl-120b-a12b",
         provider=OpenAIProvider(
             base_url=settings.llm_base_url or None,
             api_key=settings.llm_api_key or None,

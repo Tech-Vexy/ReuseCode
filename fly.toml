@@ -39,7 +39,7 @@ primary_region = "iad"
   REUSECODE_ROOT = "/work"
 
   # Default Pydantic AI model identifier (NVIDIA NIM via OpenAI-compatible API).
-  REUSECODE_MODEL = "nvidia:meta/llama-3.3-70b-instruct"
+  REUSECODE_MODEL = "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b"
 
   # Sprite name that the controller provisions and targets.
   REUSECODE_SPRITE_NAME = "reusecode"
