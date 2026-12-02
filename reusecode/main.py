@@ -414,6 +414,50 @@ def _trim_history_json(raw: str, max_messages: int, max_chars: int) -> str:
     return json.dumps(messages, default=str)
 
 
+def _flow_content_text(content: object) -> str:
+    """Flatten a ToolReturnPart content payload to plain text."""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for item in content or []:
+        inner = getattr(item, "content", item)
+        parts.append(inner if isinstance(inner, str) else str(inner))
+    return "\n".join(parts)
+
+
+def _agent_flow(messages: list) -> list[dict]:
+    """Build an ordered agent trace (LLM text, tool calls, tool results).
+
+    Walks the pydantic-ai messages produced during a run and emits compact,
+    JSON-safe step dicts the chat UI renders as a collapsible trace.
+    """
+    flow: list[dict] = []
+    for msg in messages:
+        is_response = getattr(msg, "kind", "") == "response"
+        for part in getattr(msg, "parts", []):
+            kind = getattr(part, "part_kind", "")
+            if kind == "tool-call":
+                args = getattr(part, "args", None)
+                args_text = args if isinstance(args, str) else json.dumps(args, default=str)
+                flow.append({
+                    "type": "tool_call",
+                    "name": getattr(part, "tool_name", ""),
+                    "args": (args_text or "")[:400],
+                })
+            elif kind == "tool-return":
+                flow.append({
+                    "type": "tool_result",
+                    "name": getattr(part, "tool_name", ""),
+                    "outcome": getattr(part, "outcome", "") or "",
+                    "preview": _flow_content_text(getattr(part, "content", ""))[:300],
+                })
+            elif kind == "text" and is_response:
+                text = (getattr(part, "content", "") or "").strip()
+                if text:
+                    flow.append({"type": "llm_text", "text": text[:500]})
+    return flow
+
+
 def _session_index_path() -> Path:
     """Shared session index inside the Sprite's chats directory."""
     root = Path(os.environ.get("REUSECODE_ROOT") or "/work")
@@ -567,6 +611,7 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
             gemini_model = "google:gemini-2.0-flash"
 
     async def _run() -> dict:
+        from pydantic_ai.exceptions import UnexpectedModelBehavior
         from pydantic_ai.messages import ModelMessagesTypeAdapter
         from pydantic_ai.usage import UsageLimits
 
@@ -601,21 +646,49 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
                 request_limit=settings.agent_request_limit or None,
                 tool_calls_limit=settings.agent_tool_call_limit or None,
             )
-            result = await agent.run(
-                message,
-                deps=deps,
-                message_history=history,
-                usage_limits=limits,
-                **workspace_kwarg,
-            )
+            fallback_used = False
+            try:
+                result = await agent.run(
+                    message,
+                    deps=deps,
+                    message_history=history,
+                    usage_limits=limits,
+                    **workspace_kwarg,
+                )
+            except UnexpectedModelBehavior:
+                # The model kept emitting malformed tool calls after all
+                # retries. Retry the turn once on the fallback model when one
+                # is configured (the Gemini provider path has no fallback).
+                fallback = (settings.agent_fallback_model or "").strip()
+                if not fallback or provider is not None:
+                    raise
+                agent = build_agent(model=fallback)
+                fallback_used = True
+                result = await agent.run(
+                    message,
+                    deps=deps,
+                    message_history=history,
+                    usage_limits=limits,
+                    **workspace_kwarg,
+                )
             tool_calls: list[str] = []
+            thinking_parts: list[str] = []
             for model_message in result.new_messages():
                 for part in model_message.parts:
-                    if getattr(part, "part_kind", "") == "tool-call":
+                    kind = getattr(part, "part_kind", "")
+                    if kind == "tool-call":
                         name = getattr(part, "tool_name", "")
                         if name and name not in tool_calls:
                             tool_calls.append(name)
+                    elif kind == "thinking":
+                        text = getattr(part, "content", "") or ""
+                        if text:
+                            thinking_parts.append(text)
+            thinking = "\n\n".join(thinking_parts)
+            flow = _agent_flow(result.new_messages())
             response_text = str(result.output)
+            if flow and flow[-1].get("type") == "llm_text" and flow[-1].get("text", "").strip() == response_text.strip():
+                flow.pop()
             try:
                 deps.store.save_chat_turn(session_id, "user", message)
                 deps.store.save_chat_turn(session_id, "assistant", response_text)
@@ -630,10 +703,20 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
             except Exception:
                 pass  # transcript persistence must never break a chat turn
             workspace_ref = getattr(getattr(result, "workspace", None), "ref", None)
+            model_used = (
+                gemini_model
+                or (settings.agent_fallback_model if fallback_used else "")
+                or settings.agent_model
+                or settings.model_name
+            )
             response: dict = {
                 "response": response_text,
                 "message_history": result.all_messages_json().decode("utf-8"),
                 "tool_calls": tool_calls,
+                "model": model_used,
+                "fallback_used": fallback_used,
+                "thinking": thinking,
+                "flow": flow,
             }
             if workspace_ref is not None:
                 response["workspace_ref"] = {
@@ -693,33 +776,50 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
     store = MemoryStore(paths)
     session_id = "code-agent"
 
-    agent = build_coding_agent(
-        settings,
+    agent_kwargs = dict(
         working_dir=args.working_dir or DEFAULT_WORKING_DIR,
         sprite_id=args.sprite,
         sub_agents=not args.no_sub_agents,
     )
+    agent = build_coding_agent(settings, **agent_kwargs)
     workspace_ref = load_workspace_ref(paths)
     deploy_state = load_deploy_state(paths)
     history_raw = store.load_message_history(session_id) or ""
     history = history_from_json(history_raw)
 
     async def _turn(message: str):
-        nonlocal workspace_ref, history
+        nonlocal agent, workspace_ref, history
+        from pydantic_ai.exceptions import UnexpectedModelBehavior
         from pydantic_ai.usage import UsageLimits
 
         limits = UsageLimits(
             request_limit=settings.agent_request_limit or None,
             tool_calls_limit=settings.agent_tool_call_limit or None,
         )
-        result = await run_code_agent_turn(
-            agent,
-            message,
-            message_history=history or None,
-            workspace_ref=workspace_ref,
-            usage_limits=limits,
-            deps=deploy_state,
-        )
+        try:
+            result = await run_code_agent_turn(
+                agent,
+                message,
+                message_history=history or None,
+                workspace_ref=workspace_ref,
+                usage_limits=limits,
+                deps=deploy_state,
+            )
+        except UnexpectedModelBehavior:
+            # Malformed tool calls exhausted their retries: retry the turn
+            # once on the fallback model, and keep using it for later turns.
+            fallback = (settings.agent_fallback_model or "").strip()
+            if not fallback:
+                raise
+            agent = build_coding_agent(settings, model=fallback, **agent_kwargs)
+            result = await run_code_agent_turn(
+                agent,
+                message,
+                message_history=history or None,
+                workspace_ref=workspace_ref,
+                usage_limits=limits,
+                deps=deploy_state,
+            )
         history = list(result.all_messages())
         new_ref = workspace_ref_of(result)
         if new_ref is not None:

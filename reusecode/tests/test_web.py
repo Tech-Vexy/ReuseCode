@@ -38,7 +38,8 @@ def test_root_serves_the_chat_page(web_url: str) -> None:
     body = resp.text
     assert "<!doctype html>" in body
     assert 'id="messages"' in body
-    assert "Research plan" in body
+    assert 'data-mode="research"' in body
+    assert 'id="sessionList"' in body
 
 
 def test_index_html_is_served_like_root(web_url: str) -> None:

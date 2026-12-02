@@ -324,6 +324,7 @@ def build_coding_agent(
     working_dir: str = DEFAULT_WORKING_DIR,
     sprite_id: str | None = None,
     sub_agents: bool = True,
+    model: str | None = None,
 ) -> "Agent":
     """Build a Pydantic AI agent whose tools execute inside a Fly.io Sprite.
 
@@ -375,7 +376,7 @@ def build_coding_agent(
     )
 
     agent = Agent(
-        _resolve_agent_model(settings),
+        _resolve_agent_model(settings, model),
         deps_type=DeployState,
         instructions=CODE_AGENT_INSTRUCTIONS,
         capabilities=[

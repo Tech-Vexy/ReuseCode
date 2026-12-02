@@ -188,6 +188,19 @@ class Settings(BaseModel):
     # Usage caps for one conversational agent turn (0 = unlimited).
     agent_request_limit: int = Field(default_factory=lambda: _env_int("REUSECODE_AGENT_REQUEST_LIMIT", 30))
     agent_tool_call_limit: int = Field(default_factory=lambda: _env_int("REUSECODE_AGENT_TOOL_CALL_LIMIT", 40))
+    # Retries for malformed tool calls (bad/missing args). Pydantic AI's
+    # default of 1 aborts the whole run when a weak model emits a bad call
+    # twice; 3 gives it room to self-correct.
+    agent_tool_retries: int = Field(default_factory=lambda: _env_int("REUSECODE_AGENT_TOOL_RETRIES", 3))
+    # Fallback model spec: when the agent model raises UnexpectedModelBehavior
+    # (e.g. a model that persistently emits malformed tool calls), the turn is
+    # retried once on this model. Same spec syntax as REUSECODE_AGENT_MODEL;
+    # empty string disables the fallback.
+    agent_fallback_model: str = Field(
+        default_factory=lambda: os.environ.get(
+            "REUSECODE_AGENT_FALLBACK_MODEL", "nvidia:z-ai/glm-5.3-flash"
+        ).strip()
+    )
     # Context-window management for the conversational agent: maximum number of
     # history messages kept, and a character budget; oldest request/response
     # pairs are dropped first when either limit is exceeded.
