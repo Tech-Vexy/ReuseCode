@@ -55,6 +55,30 @@ async def test_full_pipeline_forks_and_adapts(agent):
     assert metrics.lines_of_code_written == implementation.lines_added
 
 
+async def test_build_verdict_scaffolds_a_working_project(agent):
+    """A novel idea with no reusable repository still yields a verified project."""
+    report = await agent.run("Help me build a simple portfolio website")
+
+    assert report.plan is not None
+    assert report.plan.recommended_verdict == "Build"
+
+    implementation = report.implementation
+    assert implementation is not None
+    assert implementation.repository == "(new project)"
+    assert implementation.working_result
+    assert implementation.build_success
+    assert implementation.tests_failed == 0
+    assert implementation.tests_passed >= 1
+    assert implementation.files_changed
+
+    clone_root = Path(report.artifacts["clone"])
+    for relative in implementation.files_changed:
+        assert (clone_root / relative).is_file()
+    assert report.metrics is not None
+    assert report.metrics.working_result is True
+    assert report.metrics.reused_lines_of_code == 0
+
+
 async def test_plan_only_run_skips_implementation(agent):
     report = await agent.run(IDEA, implement=False)
     assert report.plan is not None

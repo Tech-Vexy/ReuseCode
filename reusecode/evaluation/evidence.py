@@ -130,18 +130,28 @@ def classify_feature(
     source_files = {p: t for p, t in inspection.source_snippets.items() if p not in test_files}
     test_snippets = {p: t for p, t in inspection.source_snippets.items() if p in test_files}
 
+    # A feature with a broad keyword set (e.g. the fallback requirement, whose
+    # keywords are the idea's content words) must not be "Covered" by a single
+    # incidental token - one generic hit is weak evidence, two is a signal.
+    min_hits = 2 if len(keywords) >= 6 else 1
+
+    def _strong(matches: list[str]) -> bool:
+        return len(set(matches)) >= min_hits
+
     # --- SOURCE evidence -------------------------------------------------
     source_hits = [(p, _matches(_code_only(t), keywords), t) for p, t in source_files.items()]
     source_hits = [(p, m, t) for p, m, t in source_hits if m]
     source_hits.sort(key=lambda item: len(item[1]), reverse=True)
+    strong_source = [h for h in source_hits if _strong(h[1])]
 
     test_hits = [(p, _matches(_code_only(t), keywords), t) for p, t in test_snippets.items()]
     test_hits = [(p, m, t) for p, m, t in test_hits if m]
+    strong_tests = [h for h in test_hits if _strong(h[1])]
 
     readme_hits = _positive_mentions(inspection.readme_excerpt, keywords)
 
-    if source_hits:
-        path, matched, text = source_hits[0]
+    if strong_source:
+        path, matched, text = strong_source[0]
         if _is_stub(text):
             return FeatureFit(
                 feature_name=requirement.name,
@@ -152,8 +162,8 @@ def classify_feature(
                 limitations=["Implementation appears to be a placeholder/stub rather than a complete feature."],
             )
         # Tests referencing the same feature raise the evidence grade.
-        if test_hits:
-            tpath, tmatched, ttext = test_hits[0]
+        if strong_tests:
+            tpath, tmatched, ttext = strong_tests[0]
             return FeatureFit(
                 feature_name=requirement.name,
                 status="Covered",
@@ -172,8 +182,8 @@ def classify_feature(
         )
 
     # --- TEST-only evidence ---------------------------------------------
-    if test_hits:
-        path, matched, text = test_hits[0]
+    if strong_tests:
+        path, matched, text = strong_tests[0]
         return FeatureFit(
             feature_name=requirement.name,
             status="Partial",
@@ -183,8 +193,42 @@ def classify_feature(
             limitations=["Tests reference this feature but the implementation was not located in inspected files."],
         )
 
+    # --- Weak keyword overlap -------------------------------------------
+    if source_hits:
+        path, matched, text = source_hits[0]
+        if _is_stub(text):
+            return FeatureFit(
+                feature_name=requirement.name,
+                status="Partial",
+                evidence_type="SOURCE",
+                evidence_location=path,
+                evidence=_excerpt(text, matched[0]),
+                limitations=["Implementation appears to be a placeholder/stub rather than a complete feature."],
+            )
+        return FeatureFit(
+            feature_name=requirement.name,
+            status="Partial",
+            evidence_type="SOURCE",
+            evidence_location=path,
+            evidence=_excerpt(text, matched[0]),
+            limitations=[
+                f"Only weak keyword overlap ({', '.join(sorted(set(matched)))}) supports this "
+                "requirement; a single incidental token is not enough to call it covered."
+            ],
+        )
+    if test_hits:
+        path, matched, text = test_hits[0]
+        return FeatureFit(
+            feature_name=requirement.name,
+            status="Partial",
+            evidence_type="TEST",
+            evidence_location=path,
+            evidence=_excerpt(text, matched[0]),
+            limitations=["Tests weakly reference this feature but the implementation was not located in inspected files."],
+        )
+
     # --- README-only evidence -------------------------------------------
-    if readme_hits:
+    if readme_hits and _strong(readme_hits):
         return FeatureFit(
             feature_name=requirement.name,
             status="Partial",

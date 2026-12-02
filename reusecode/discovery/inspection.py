@@ -16,6 +16,7 @@ from pathlib import PurePosixPath
 
 from ..config import Settings
 from ..connectors.github import ConnectorError, GitHubConnector
+from ..lexical import content_tokens
 from ..schemas import IdeaSpec, InspectionResult, ManifestInfo, RepoFile, RepoMetadata
 
 __all__ = ["shallow_inspect", "targeted_inspect", "shallow_inspect_local"]
@@ -217,10 +218,20 @@ def _parse_dependencies(path: str, text: str) -> list[str]:
 
 
 def _feature_keywords(spec: IdeaSpec) -> dict[str, list[str]]:
-    """Map each requirement to lowercase keyword tokens used for matching."""
+    """Map each requirement to lowercase keyword tokens used for matching.
+
+    Keywords come from the feature name *and* its description, filtered to
+    content words. This matters for the fallback requirement ("Core domain
+    functionality"), whose name is generic but whose description carries the
+    raw idea - without it, keywords like "core"/"domain" would substring-match
+    almost any repository.
+    """
     keywords: dict[str, list[str]] = {}
     for feature in spec.features:
-        tokens = [t for t in re.split(r"[^a-z0-9]+", feature.name.lower()) if len(t) > 2]
+        description = feature.description or ""
+        if description.lower().startswith("derived from idea text:"):
+            description = description.split(":", 1)[1]
+        tokens = [t for t in content_tokens(f"{feature.name} {description}") if len(t) > 2]
         # Synonyms that commonly appear in code and docs.
         synonyms: list[str] = []
         lowered = feature.name.lower()
@@ -252,7 +263,7 @@ def _feature_keywords(spec: IdeaSpec) -> dict[str, list[str]]:
             synonyms += ["tenant", "school_id", "organization"]
         if "api" in lowered:
             synonyms += ["api", "rest", "graphql", "endpoint"]
-        keywords[feature.name] = list(dict.fromkeys(tokens + synonyms))
+        keywords[feature.name] = list(dict.fromkeys(tokens + synonyms)) or [feature.name.lower()]
     return keywords
 
 

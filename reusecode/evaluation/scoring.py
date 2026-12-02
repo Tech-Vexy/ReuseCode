@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from ..discovery.inspection import COPYLEFT
+from ..lexical import idea_vocab, word_similarity
 from ..schemas import (
     IdeaSpec,
     InspectionResult,
@@ -191,6 +192,25 @@ def evaluate_repository(
     evaluation.next_steps = next_steps
     if lic_note:
         evaluation.risks.insert(0, lic_note)
+
+    # Lexical relevance: how much of the idea's content vocabulary shows up in
+    # the repository's own description and README. Recorded like the vector
+    # stage's semantic_fit bonus - a small score nudge, not a verdict input.
+    idea_terms = idea_vocab(spec.raw_idea, spec.title)
+    repo_text = " ".join(
+        part
+        for part in (metadata.full_name, metadata.description or "", inspection.readme_excerpt[:2000])
+        if part
+    )
+    lexical = word_similarity(idea_terms, repo_text)
+    if lexical > 0:
+        bonus = round(10.0 * lexical, 2)
+        evaluation.score = round(min(100.0, evaluation.score + bonus), 2)
+        evaluation.score_breakdown["lexical_fit"] = bonus
+        evaluation.verdict_rationale += (
+            f" Lexical overlap between the idea and repository text: {lexical:.2f} (+{bonus} score)."
+        )
+
     evaluation.index_status = "deeply_inspected"
     return evaluation
 

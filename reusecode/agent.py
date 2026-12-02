@@ -26,7 +26,14 @@ from .discovery.search import decompose_idea, discover
 from .evaluation.scoring import choose_recommendation, evaluate_repository
 from .execution.adaptation import FileEdit, apply_patch, count_lines, generate_patch, select_gap
 from .execution.cloning import CloneResult, clone_repository, materialize_fixture, reset_dir
-from .execution.runner import CommandPolicy, CommandResult, detect_test_command, run_command, scan_for_dangers
+from .execution.runner import (
+    CommandPolicy,
+    CommandResult,
+    detect_test_command,
+    has_executable,
+    run_command,
+    scan_for_dangers,
+)
 from .instrumentation import Stopwatch, UsageTracker
 from .memory.store import MemoryStore
 from .reporting.report import write_plan
@@ -88,6 +95,10 @@ Hard rules:
   inspect its local structure, use the project-file tools to implement the user's
   requested changes, and run its tests. Report exact files and test results; never
   claim success if verification failed. Keep edits small and preserve the foundation.
+- When the verdict is BUILD - no existing repository is reusable, which is normal
+  for new or unusual ideas - call `scaffold_project` to generate a small working
+  project skeleton, then implement the idea's features with `write_project_file`
+  and verify with `run_project`. BUILD is a starting point, not a dead end.
 - A new chat turn runs in a fresh process. Re-run the needed connector and repository
   tools instead of assuming in-memory state from an earlier turn still exists.
   Persistent memory survives: use `recall_memory` at the start of a session to
@@ -402,33 +413,40 @@ class ReuseCodeAgent:
             if implement and best is not None and verdict in {"Use", "Fork"}:
                 emit("implement", f"forking and adapting {best.full_name}")
                 implementation = await self._implement_best(spec, best, evaluations)
-                if implementation is not None:
-                    emit(
-                        "implement",
-                        f"{implementation.repository}: working_result={implementation.working_result} "
-                        f"tests {implementation.tests_passed}p/{implementation.tests_failed}f",
+            elif implement and verdict == "Build":
+                # No repository was reusable - the honest answer is a new
+                # project, not silence. Scaffold one and verify it runs.
+                emit("implement", "no reusable foundation - scaffolding a new project")
+                implementation = self._implement_from_scratch(spec)
+            if implementation is not None:
+                emit(
+                    "implement",
+                    f"{implementation.repository}: working_result={implementation.working_result} "
+                    f"tests {implementation.tests_passed}p/{implementation.tests_failed}f",
+                )
+            # If the top-scoring candidate could not be verified but a lower
+            # ranked one was, the plan must reflect what was actually done.
+            if (
+                implementation is not None
+                and best is not None
+                and implementation.working_result
+                and verdict in {"Use", "Fork"}
+                and implementation.repository != best.full_name
+            ):
+                fallback = self._evaluations.get(implementation.repository)
+                if fallback is not None:
+                    plan.evaluations = evaluations
+                    plan.recommended_repository = fallback.full_name
+                    plan.recommended_commit = fallback.commit_sha
+                    plan.feature_coverage = fallback.feature_breakdown
+                    plan.missing_features = [
+                        f.feature_name for f in fallback.feature_breakdown if f.status in {"Missing", "Partial"}
+                    ]
+                    plan.summary += (
+                        f" The top-scoring candidate ({best.full_name}) could not be built in this "
+                        f"environment, so the verified foundation {fallback.full_name} was forked instead."
                     )
-                # If the top-scoring candidate could not be verified but a lower
-                # ranked one was, the plan must reflect what was actually done.
-                if (
-                    implementation is not None
-                    and implementation.working_result
-                    and implementation.repository != best.full_name
-                ):
-                    fallback = self._evaluations.get(implementation.repository)
-                    if fallback is not None:
-                        plan.evaluations = evaluations
-                        plan.recommended_repository = fallback.full_name
-                        plan.recommended_commit = fallback.commit_sha
-                        plan.feature_coverage = fallback.feature_breakdown
-                        plan.missing_features = [
-                            f.feature_name for f in fallback.feature_breakdown if f.status in {"Missing", "Partial"}
-                        ]
-                        plan.summary += (
-                            f" The top-scoring candidate ({best.full_name}) could not be built in this "
-                            f"environment, so the verified foundation {fallback.full_name} was forked instead."
-                        )
-                        plan_path = self.generate_report(plan)
+                    plan_path = self.generate_report(plan)
 
         # ``watch.elapsed`` is only set when the timer's context exits, so the
         # metrics must be built once the whole run has finished.
@@ -601,6 +619,92 @@ class ReuseCodeAgent:
             next_steps=next_steps,
         )
 
+    def _generate_project(self, spec: IdeaSpec):
+        """Write a minimal working project for an idea with no reusable base.
+
+        The output lands in ``clone_dir`` (the agent's project workspace) and
+        is ``git init``-ed when possible, so the project-file tools and HEAD
+        tracking work on it exactly like a forked foundation.
+        """
+        from .baseline.from_scratch import generate_from_scratch
+
+        dest = self.paths.clone_dir
+        reset_dir(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        project = generate_from_scratch(spec, dest)
+        if has_executable("git"):
+            init = self.run_project(["git", "init", "-q"], dest)
+            if not init.ok and not (dest / ".git").exists():
+                (dest / ".git").mkdir(exist_ok=True)
+        else:
+            # The project-file tools only require a .git marker; without git
+            # itself an empty directory is enough to keep edits working.
+            (dest / ".git").mkdir(exist_ok=True)
+        return project
+
+    def scaffold_project(self, idea: str) -> dict[str, Any]:
+        """Scaffold a brand-new project when discovery finds nothing reusable.
+
+        This is the conversational-agent counterpart of the pipeline's Build
+        path: it produces a small pytest-verified skeleton the model can then
+        extend with ``write_project_file``.
+        """
+        spec = decompose_idea(idea)
+        project = self._generate_project(spec)
+        test_command = detect_test_command(self.paths.clone_dir)
+        run = self.run_project(test_command, self.paths.clone_dir)
+        passed, failed = parse_pytest_counts(run.stdout + run.stderr)
+        self.store.save_idea(spec)
+        working = bool(run.ok and failed == 0 and passed > 0)
+        notes = [
+            f"Scaffolded {len(project.files)} files ({project.lines_written} lines) "
+            f"for '{spec.title}'.",
+            f"Test command: {' '.join(test_command)}.",
+        ]
+        if not working:
+            output = (run.stderr or run.stdout).strip()
+            notes.append(f"Baseline tests did not pass (exit={run.returncode}).")
+            if output:
+                notes.append(f"Test output (last 1200 characters): {output[-1200:]}")
+        return {
+            "project_dir": str(self.paths.clone_dir),
+            "files": project.files,
+            "lines_written": project.lines_written,
+            "test_command": test_command,
+            "tests_passed": passed,
+            "tests_failed": failed,
+            "working_result": working,
+            "notes": notes,
+        }
+
+    def _implement_from_scratch(self, spec: IdeaSpec) -> ImplementationResult:
+        """Build verdict path: scaffold and verify a new project end to end."""
+        project = self._generate_project(spec)
+        test_command = detect_test_command(self.paths.clone_dir)
+        run = self.run_project(test_command, self.paths.clone_dir)
+        passed, failed = parse_pytest_counts(run.stdout + run.stderr)
+        result = ImplementationResult(
+            repository="(new project)",
+            implemented_feature=spec.title,
+            files_changed=project.files,
+            lines_added=project.lines_written,
+            tests_passed=passed,
+            tests_failed=failed,
+            build_success=run.ok,
+            working_result=bool(run.ok and failed == 0 and passed > 0),
+            notes=[
+                f"No reusable foundation found; scaffolded a new project "
+                f"({len(project.files)} files, {project.lines_written} lines).",
+                f"Test command: {' '.join(test_command)}.",
+            ],
+        )
+        if not result.working_result:
+            output = (run.stderr or run.stdout).strip()
+            result.notes.append(f"Verification failed (exit={run.returncode}).")
+            if output:
+                result.notes.append(f"Test output (last 1200 characters): {output[-1200:]}")
+        return result
+
     async def _implement_best(
         self,
         spec: IdeaSpec,
@@ -702,7 +806,12 @@ class ReuseCodeAgent:
     ) -> RunMetrics:
         usage = self.usage.as_dict()
         reused = 0
-        if implementation is not None and Path(self.paths.clone_dir).exists():
+        # A scaffolded project reuses nothing; only forked foundations do.
+        if (
+            implementation is not None
+            and implementation.repository != "(new project)"
+            and Path(self.paths.clone_dir).exists()
+        ):
             reused = max(0, _count_repo_lines(self.paths.clone_dir) - implementation.lines_added)
         return RunMetrics(
             idea_title=spec.title,
@@ -873,58 +982,64 @@ def build_agent(
         deps_type=ReuseCodeAgent,
         instructions=AGENT_INSTRUCTIONS,
         capabilities=capabilities,
+        retries={"tools": settings.agent_tool_retries},
     )
 
     @agent.tool
-    async def verify_connector(ctx: RunContext[ReuseCodeAgent]) -> str:
+    async def verify_connector(ctx: RunContext[ReuseCodeAgent], **_ignored: Any) -> str:
         """Verify the Sprites GitHub Connector and which routes it forwards."""
         return _pack(await ctx.deps.verify_connector())
 
     @agent.tool
-    async def search_repos(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
+    async def search_repos(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Decompose an idea and discover candidate GitHub repositories."""
         spec, discovery = await ctx.deps.search_repos(idea)
         return _pack({"spec": spec.model_dump(), "discovery": discovery.model_dump()})
 
     @agent.tool
-    async def repo_info(ctx: RunContext[ReuseCodeAgent], full_name: str) -> str:
+    async def repo_info(ctx: RunContext[ReuseCodeAgent], full_name: str, **_ignored: Any) -> str:
         """Retrieve metadata for a repository (stars, licence, activity, commit)."""
         return _pack(await ctx.deps.repo_info(full_name))
 
     @agent.tool
-    async def inspect_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, deep: bool = False, idea: str = "") -> str:
+    async def inspect_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, deep: bool = False, idea: str = "", **_ignored: Any) -> str:
         """Inspect repository structure and files. Set deep=True for targeted source reading."""
         spec = decompose_idea(idea) if idea else None
         return _pack(await ctx.deps.inspect_repo(full_name, deep=deep, spec=spec))
 
     @agent.tool
-    async def score_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str) -> str:
+    async def score_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str, **_ignored: Any) -> str:
         """Evaluate feature coverage and suitability for a repository, including a verdict."""
         spec = decompose_idea(idea)
         return _pack(await ctx.deps.score_repo(full_name, spec))
 
     @agent.tool
-    def clone_repo(ctx: RunContext[ReuseCodeAgent], full_name: str) -> str:
+    def clone_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, **_ignored: Any) -> str:
         """Clone a repository into the Sprite workspace (only after a verdict)."""
         return _pack(ctx.deps.clone_repo(full_name))
 
     @agent.tool
-    def run_project(ctx: RunContext[ReuseCodeAgent], command: list[str]) -> str:
+    def run_project(ctx: RunContext[ReuseCodeAgent], command: list[str], **_ignored: Any) -> str:
         """Execute an argument-list build/test command in the cloned project under the allow-list."""
         return _pack(ctx.deps.run_project(command, ctx.deps.paths.clone_dir))
 
     @agent.tool
-    def read_project_file(ctx: RunContext[ReuseCodeAgent], relative_path: str) -> str:
+    def read_project_file(ctx: RunContext[ReuseCodeAgent], relative_path: str, **_ignored: Any) -> str:
         """Read a bounded, non-secret file from the currently cloned project."""
         return ctx.deps.read_project_file(relative_path)
 
     @agent.tool
-    def write_project_file(ctx: RunContext[ReuseCodeAgent], relative_path: str, content: str) -> str:
+    def write_project_file(ctx: RunContext[ReuseCodeAgent], relative_path: str, content: str, **_ignored: Any) -> str:
         """Create or edit a project file inside the cloned foundation. Never writes outside the project."""
         return _pack(ctx.deps.write_project_file(relative_path, content))
 
     @agent.tool
-    def implement_gap(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str) -> str:
+    def scaffold_project(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
+        """Scaffold a new project from scratch (BUILD verdict: nothing reusable exists)."""
+        return _pack(ctx.deps.scaffold_project(idea))
+
+    @agent.tool
+    def implement_gap(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str, **_ignored: Any) -> str:
         """Implement the highest-priority unmet requirement in the forked repository."""
         spec = decompose_idea(idea)
         evaluation = ctx.deps._evaluations.get(full_name)
@@ -934,7 +1049,7 @@ def build_agent(
         return _pack({"written": written, "edits": [e.model_dump() for e in edits]})
 
     @agent.tool
-    async def save_memory(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
+    async def save_memory(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Persist research findings for an idea as local JSON."""
         spec = decompose_idea(idea)
         discovery = await discover(ctx.deps.connector, spec, ctx.deps.settings)
@@ -942,7 +1057,7 @@ def build_agent(
         return _pack({"paths": paths})
 
     @agent.tool
-    async def generate_report(ctx: RunContext[ReuseCodeAgent], idea: str) -> str:
+    async def generate_report(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Write REUSE_PLAN.md for the evaluations gathered so far."""
         spec = decompose_idea(idea)
         evaluations = list(ctx.deps._evaluations.values())
@@ -951,19 +1066,19 @@ def build_agent(
         return _pack({"plan_path": str(ctx.deps.generate_report(plan))})
 
     @agent.tool
-    def remember(ctx: "RunContext[ReuseCodeAgent]", fact: str) -> str:
+    def remember(ctx: "RunContext[ReuseCodeAgent]", fact: str, **_ignored: Any) -> str:
         """Store a durable note (preference, decision, finding) in persistent memory."""
         path = ctx.deps.store.append_note(fact)
         return _pack({"saved": str(path)})
 
     @agent.tool
-    def recall_memory(ctx: "RunContext[ReuseCodeAgent]") -> str:
+    def recall_memory(ctx: "RunContext[ReuseCodeAgent]", **_ignored: Any) -> str:
         """Recall durable notes and previously researched ideas from memory."""
         return _pack(ctx.deps.store.recall_context())
 
     @agent.tool
     async def delegate_research(
-        ctx: "RunContext[ReuseCodeAgent]", question: str, focus_repo: str = ""
+        ctx: "RunContext[ReuseCodeAgent]", question: str, focus_repo: str = "", **_ignored: Any
     ) -> str:
         """Delegate a focused research question to a sub-agent with read-only repo tools.
 
@@ -971,20 +1086,25 @@ def build_agent(
         its context budget. The sub-agent shares this run's connector, caches
         and memory store.
         """
-        sub = Agent(resolved_model, deps_type=ReuseCodeAgent, instructions=SUBAGENT_INSTRUCTIONS)
+        sub = Agent(
+            agent_model,
+            deps_type=ReuseCodeAgent,
+            instructions=SUBAGENT_INSTRUCTIONS,
+            retries={"tools": settings.agent_tool_retries},
+        )
 
         @sub.tool
-        async def repo_info(c: "RunContext[ReuseCodeAgent]", full_name: str) -> str:
+        async def repo_info(c: "RunContext[ReuseCodeAgent]", full_name: str, **_ignored: Any) -> str:
             """Retrieve metadata for a repository."""
             return _pack(await c.deps.repo_info(full_name))
 
         @sub.tool
-        async def inspect_repo(c: "RunContext[ReuseCodeAgent]", full_name: str, deep: bool = False) -> str:
+        async def inspect_repo(c: "RunContext[ReuseCodeAgent]", full_name: str, deep: bool = False, **_ignored: Any) -> str:
             """Inspect repository structure and files; deep=True reads targeted source."""
             return _pack(await c.deps.inspect_repo(full_name, deep=deep))
 
         @sub.tool
-        def recall_memory(c: "RunContext[ReuseCodeAgent]") -> str:
+        def recall_memory(c: "RunContext[ReuseCodeAgent]", **_ignored: Any) -> str:
             """Recall durable notes and previously researched ideas."""
             return _pack(c.deps.store.recall_context())
 

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 
 from ..config import Settings
 from ..connectors.github import ConnectorError, ConnectorStatus, GitHubConnector, parse_repo_metadata
+from ..lexical import content_tokens, idea_vocab, word_similarity
 from ..schemas import DiscoveryCandidate, DiscoveryResult, FeatureRequirement, IdeaSpec
 
 __all__ = ["decompose_idea", "generate_queries", "discover", "shortlist"]
@@ -117,10 +118,22 @@ def _language_qualifier(spec: IdeaSpec) -> str:
 
 def generate_queries(spec: IdeaSpec, count: int = 4) -> list[str]:
     """Generate 3-5 *distinct* GitHub search queries from an idea spec."""
-    title_terms = " ".join(_tokens(spec.title)[:5]) or "software"
+    vocab = idea_vocab(spec.raw_idea, spec.title)
+    title_terms = (
+        " ".join(content_tokens(spec.title, limit=6))
+        or " ".join(_tokens(spec.title)[:5])
+        or "software"
+    )
     lang = _language_qualifier(spec)
-    feature_terms = " ".join(f.name.lower() for f in spec.features[:3])
-    critical = " ".join(f.name.lower() for f in spec.critical_features()[:2]) or feature_terms
+    feature_terms = " ".join(
+        dict.fromkeys(t for f in spec.features[:3] for t in content_tokens(f.name, limit=4))
+    )[:120]
+    critical = (
+        " ".join(
+            dict.fromkeys(t for f in spec.critical_features()[:2] for t in content_tokens(f.name, limit=4))
+        )[:120]
+        or feature_terms
+    )
 
     templates = [
         f"{title_terms} {lang}".strip(),
@@ -133,8 +146,13 @@ def generate_queries(spec: IdeaSpec, count: int = 4) -> list[str]:
     queries: list[str] = []
     for query in templates:
         normalized = " ".join(query.split())
-        if normalized and normalized not in queries:
-            queries.append(normalized)
+        if not normalized or normalized in queries:
+            continue
+        # Drop queries that share no content word with the idea - they can
+        # only return unrelated repositories (e.g. a bare "library" query).
+        if vocab and not (set(_tokens(normalized)) & vocab):
+            continue
+        queries.append(normalized)
     return queries[: max(3, min(5, count))]
 
 
@@ -151,12 +169,20 @@ def _stars_score(stars: int) -> float:
     return min(1.0, math.log10(stars + 1) / 4.0)  # saturates around 10k stars
 
 
-def _score_candidate(candidate: DiscoveryCandidate) -> float:
+def _score_candidate(candidate: DiscoveryCandidate, idea_terms: set[str]) -> float:
+    """Rank a candidate: popularity signals plus lexical relevance to the idea.
+
+    Without the relevance term, a popular but unrelated repository can outrank
+    a mediocre but on-topic one purely on stars and recency.
+    """
+    repo_text = f"{candidate.full_name} {candidate.description or ''}"
+    relevance = word_similarity(idea_terms, repo_text) if idea_terms else 0.0
     return round(
-        0.35 * _recency_score(candidate.pushed_at)
-        + 0.30 * _stars_score(candidate.stars)
-        + 0.20 * min(1.0, len(candidate.matched_queries) / 3.0)
-        + 0.15 * (1.0 if candidate.license_spdx else 0.0),
+        0.30 * relevance
+        + 0.25 * _recency_score(candidate.pushed_at)
+        + 0.20 * _stars_score(candidate.stars)
+        + 0.15 * min(1.0, len(candidate.matched_queries) / 3.0)
+        + 0.10 * (1.0 if candidate.license_spdx else 0.0),
         4,
     )
 
@@ -229,8 +255,9 @@ async def discover(
             else:
                 existing.matched_queries.append(query)
 
+    idea_terms = idea_vocab(spec.raw_idea, spec.title)
     for candidate in by_name.values():
-        candidate.score_hint = _score_candidate(candidate)
+        candidate.score_hint = _score_candidate(candidate, idea_terms)
 
     candidates = sorted(by_name.values(), key=lambda c: c.score_hint, reverse=True)
     shortlist_names, deep_names = shortlist(candidates, settings.shortlist_size, settings.deep_inspection_size)
