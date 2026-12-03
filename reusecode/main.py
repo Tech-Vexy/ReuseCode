@@ -16,6 +16,7 @@ import re
 import shlex
 import sys
 import threading
+from datetime import UTC
 from pathlib import Path
 
 from .agent import ReuseCodeAgent
@@ -467,7 +468,7 @@ def _session_index_path() -> Path:
 def _update_session_index(session_id: str, title: str) -> None:
     """Upsert {id,title,updated} into the shared JSONL session index."""
     try:
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         path = _session_index_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -484,7 +485,7 @@ def _update_session_index(session_id: str, title: str) -> None:
         entries[session_id] = {
             "id": session_id,
             "title": existing.get("title") or title or session_id,
-            "updated": datetime.now(timezone.utc).isoformat(),
+            "updated": datetime.now(UTC).isoformat(),
         }
         path.write_text(
             "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries.values()),
@@ -571,6 +572,7 @@ def _cmd_agent_chat(_args: argparse.Namespace) -> int:
         if not gemini_gateway_url and not google_key:
             async def _discover_gemini() -> str:
                 import httpx
+
                 from .connectors.gateway import GATEWAY_LIST_URL, _extract_connector_gateway
                 async with httpx.AsyncClient(timeout=15.0) as http:
                     try:
@@ -740,7 +742,6 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
     """
     from .code_agent import (
         DEFAULT_WORKING_DIR,
-        DeployState,
         build_coding_agent,
         harness_available,
         history_from_json,
@@ -776,11 +777,11 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
     store = MemoryStore(paths)
     session_id = "code-agent"
 
-    agent_kwargs = dict(
-        working_dir=args.working_dir or DEFAULT_WORKING_DIR,
-        sprite_id=args.sprite,
-        sub_agents=not args.no_sub_agents,
-    )
+    agent_kwargs = {
+        "working_dir": args.working_dir or DEFAULT_WORKING_DIR,
+        "sprite_id": args.sprite,
+        "sub_agents": not args.no_sub_agents,
+    }
     agent = build_coding_agent(settings, **agent_kwargs)
     workspace_ref = load_workspace_ref(paths)
     deploy_state = load_deploy_state(paths)
@@ -851,7 +852,7 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
                     await client.set_url_auth(info["name"], "public")
                 finally:
                     await client.aclose()
-                print(f"[sprite] URL auth set to public")
+                print("[sprite] URL auth set to public")
             except Exception as exc:
                 print(f"[sprite] could not set URL auth to public: {exc}", file=sys.stderr)
         if url:

@@ -23,6 +23,9 @@ implementations, templates, libraries and frameworks already exist. That wastes
 inference, duplicates functionality and burns development time.
 
 ReuseCode inserts a discovery-and-evaluation stage between the idea and the code.
+It treats every software idea as a search for *similar existing projects* first:
+decompose the idea into domain-specific requirements, find candidates on GitHub,
+decide whether to use, fork or build — then only generate what is missing.
 
 ## Verdicts
 
@@ -132,8 +135,8 @@ idea ─► Requirement Engine ─► Discovery ─► Inspect (2 passes) ─►
 
 | Stage | Module | Responsibility |
 | --- | --- | --- |
-| 1. Idea understanding | [`discovery/search.py`](reusecode/discovery/search.py) | Decompose the idea into a structured `IdeaSpec` (features + priorities, stack, constraints) and generate 3–5 distinct search queries. |
-| 2. Discovery | [`discovery/search.py`](reusecode/discovery/search.py) | Search GitHub, deduplicate, rank and shortlist candidates. |
+| 1. Idea understanding | [`discovery/search.py`](reusecode/discovery/search.py) | Decompose any idea into a structured `IdeaSpec` (domain features + priorities, stack, constraints) via need-list extraction and a cross-domain capability lexicon, then generate 3–5 distinct *similar-project* search queries. The chat agent can refine this with `define_requirements`. |
+| 2. Discovery | [`discovery/search.py`](reusecode/discovery/search.py) | Search GitHub, deduplicate, rank by lexical relevance (demoting awesome-lists) and shortlist candidates. |
 | 3. Metadata | [`discovery/metadata.py`](reusecode/discovery/metadata.py) | Retrieve stars, language, licence, activity, default branch and commit SHA. |
 | 4. Inspection | [`discovery/inspection.py`](reusecode/discovery/inspection.py) | Pass 1 (shallow): README, LICENSE, tree, manifests, docs, tests. Pass 2 (targeted): read the source files most likely to evidence each requirement. |
 | 5. Evaluation | [`evaluation/evidence.py`](reusecode/evaluation/evidence.py), [`evaluation/scoring.py`](reusecode/evaluation/scoring.py) | Classify feature coverage with evidence, then score 8 suitability components. |
@@ -144,10 +147,11 @@ idea ─► Requirement Engine ─► Discovery ─► Inspect (2 passes) ─►
 
 ### Custom agent tools
 
-`search_repos`, `repo_info`, `inspect_repo`, `score_repo`, `clone_repo`,
-`run_project`, `implement_gap`, `save_memory`, `generate_report`. Each has exactly
-one responsibility, and the agent **cannot enter implementation mode before a
-verdict has been produced**.
+`define_requirements`, `search_repos`, `repo_info`, `inspect_repo`, `score_repo`,
+`clone_repo`, `run_project`, `implement_gap`, `save_memory`, `generate_report`.
+Each has exactly one responsibility, and the agent **cannot enter implementation
+mode before a verdict has been produced**. Use `define_requirements` when the
+heuristic decomposition is too vague so discovery targets the user's real domain.
 
 ### Workspace layout
 

@@ -13,6 +13,7 @@ import pytest
 from reusecode.agent import ReuseCodeAgent
 from reusecode.config import Settings, WorkspacePaths
 from reusecode.connectors.github import FixtureGitHubConnector
+from reusecode.memory.store import MemoryStore
 
 # The canonical example idea from the plan.
 IDEA = (
@@ -40,9 +41,7 @@ def connector() -> FixtureGitHubConnector:
 
 
 @pytest.fixture
-def store(workspace: WorkspacePaths) -> "MemoryStore":
-    from reusecode.memory.store import MemoryStore
-
+def store(workspace: WorkspacePaths) -> MemoryStore:
     return MemoryStore(workspace)
 
 

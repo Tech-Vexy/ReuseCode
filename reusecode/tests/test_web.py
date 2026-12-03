@@ -40,6 +40,15 @@ def test_root_serves_the_chat_page(web_url: str) -> None:
     assert 'id="messages"' in body
     assert 'data-mode="research"' in body
     assert 'id="sessionList"' in body
+    assert 'id="lab"' in body
+    assert 'id="findings"' in body
+    assert 'id="intake"' in body
+    assert "Discover before you generate" in body
+    assert 'id="cmdPalette"' in body
+    assert "/research" in body
+    assert "composer shortcuts" in body.lower() or "Repositories from findings" in body
+    assert "mode-seg" not in body
+    assert "researches before coding" in body.lower() or "researches GitHub" in body
 
 
 def test_index_html_is_served_like_root(web_url: str) -> None:

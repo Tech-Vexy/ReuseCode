@@ -55,12 +55,15 @@ def test_portfolio_queries_use_content_words():
 
 def test_fallback_feature_keywords_come_from_the_idea_not_the_name():
     spec = decompose_idea(PORTFOLIO_IDEA)
-    keywords = _feature_keywords(spec)["Core domain functionality"]
-    assert "portfolio" in keywords
-    assert "website" in keywords
-    # The old behaviour - generic name tokens - must be gone.
+    # Domain-agnostic decomposition should name the capability from the idea
+    # (e.g. "Portfolio site"), never a generic placeholder.
+    assert spec.features
+    assert all(f.name != "Core domain functionality" for f in spec.features)
+    all_keywords = [kw for kws in _feature_keywords(spec).values() for kw in kws]
+    assert "portfolio" in all_keywords
+    assert "website" in all_keywords or "site" in all_keywords
     for generic in ("core", "domain", "functionality"):
-        assert generic not in keywords
+        assert generic not in all_keywords
 
 
 def test_unrelated_kernel_repo_is_missing_not_covered():

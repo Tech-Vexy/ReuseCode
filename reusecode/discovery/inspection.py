@@ -221,48 +221,62 @@ def _feature_keywords(spec: IdeaSpec) -> dict[str, list[str]]:
     """Map each requirement to lowercase keyword tokens used for matching.
 
     Keywords come from the feature name *and* its description, filtered to
-    content words. This matters for the fallback requirement ("Core domain
-    functionality"), whose name is generic but whose description carries the
-    raw idea - without it, keywords like "core"/"domain" would substring-match
-    almost any repository.
+    content words. This matters for synthesized fallback requirements whose
+    name may be thin: the description still carries the raw idea, so we do not
+    let generic tokens substring-match almost any repository.
     """
     keywords: dict[str, list[str]] = {}
     for feature in spec.features:
         description = feature.description or ""
-        if description.lower().startswith("derived from idea text:"):
-            description = description.split(":", 1)[1]
+        for prefix in (
+            "derived from idea text:",
+            "stated requirement from idea:",
+        ):
+            if description.lower().startswith(prefix):
+                description = description.split(":", 1)[1]
+                break
         tokens = [t for t in content_tokens(f"{feature.name} {description}") if len(t) > 2]
-        # Synonyms that commonly appear in code and docs.
+        # Cross-domain synonyms that commonly appear in code and docs.
         synonyms: list[str] = []
         lowered = feature.name.lower()
-        if "registration" in lowered:
-            synonyms += ["student", "register", "enrol", "enroll"]
+        if "registration" in lowered or "sign-up" in lowered or "signup" in lowered:
+            synonyms += ["register", "enrol", "enroll", "signup", "sign_up", "user"]
         if "access control" in lowered or "rbac" in lowered:
-            synonyms += ["role", "permission", "rbac", "authoriz", "grant"]
+            synonyms += ["role", "permission", "rbac", "authoriz", "grant", "acl"]
         if "report" in lowered:
-            synonyms += ["report", "transcript", "reportcard", "report_card"]
-        if "authentication" in lowered:
-            synonyms += ["auth", "login", "session"]
+            synonyms += ["report", "transcript", "reportcard", "report_card", "analytics"]
+        if "authentication" in lowered or lowered == "auth":
+            synonyms += ["auth", "login", "session", "oauth", "jwt"]
         if "attendance" in lowered:
             synonyms += ["attendance", "presence"]
         if "grading" in lowered:
             synonyms += ["grade", "mark", "score"]
-        if "timetabl" in lowered:
-            synonyms += ["timetable", "schedule", "period"]
-        if "fee" in lowered:
-            synonyms += ["fee", "payment", "invoice", "billing"]
-        if "notification" in lowered:
-            synonyms += ["notify", "notification", "email", "sms"]
+        if "timetabl" in lowered or "schedul" in lowered:
+            synonyms += ["timetable", "schedule", "period", "calendar"]
+        if "fee" in lowered or "payment" in lowered or "billing" in lowered:
+            synonyms += ["fee", "payment", "invoice", "billing", "stripe", "checkout"]
+        if "notification" in lowered or "messaging" in lowered or "chat" in lowered:
+            synonyms += ["notify", "notification", "email", "sms", "message", "chat", "websocket"]
         if "dashboard" in lowered:
             synonyms += ["dashboard", "analytics", "stats"]
-        if "offline" in lowered:
-            synonyms += ["offline", "self-host", "selfhost"]
+        if "offline" in lowered or "local-first" in lowered:
+            synonyms += ["offline", "self-host", "selfhost", "local_first", "localfirst"]
         if "sync" in lowered:
             synonyms += ["sync", "replicat"]
         if "multi-tenan" in lowered or "multi-school" in lowered:
-            synonyms += ["tenant", "school_id", "organization"]
+            synonyms += ["tenant", "organization", "org_id", "workspace"]
         if "api" in lowered:
-            synonyms += ["api", "rest", "graphql", "endpoint"]
+            synonyms += ["api", "rest", "graphql", "endpoint", "router"]
+        if "portfolio" in lowered:
+            synonyms += ["portfolio", "resume", "homepage", "landing"]
+        if "marketplace" in lowered or "listing" in lowered:
+            synonyms += ["marketplace", "listing", "classified", "catalog"]
+        if "search" in lowered:
+            synonyms += ["search", "query", "index", "elasticsearch", "meilisearch"]
+        if "cache" in lowered:
+            synonyms += ["cache", "redis", "memcache"]
+        if "ci" in lowered or "cd" in lowered or "deploy" in lowered:
+            synonyms += ["ci", "cd", "pipeline", "deploy", "workflow"]
         keywords[feature.name] = list(dict.fromkeys(tokens + synonyms)) or [feature.name.lower()]
     return keywords
 

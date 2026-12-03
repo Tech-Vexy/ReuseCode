@@ -22,7 +22,7 @@ from .config import Settings, WorkspacePaths
 from .connectors.github import ConnectorStatus, GitHubConnector, build_connector
 from .discovery.inspection import shallow_inspect, targeted_inspect
 from .discovery.metadata import fetch_many
-from .discovery.search import decompose_idea, discover
+from .discovery.search import apply_requirements, decompose_idea, discover
 from .evaluation.scoring import choose_recommendation, evaluate_repository
 from .execution.adaptation import FileEdit, apply_patch, count_lines, generate_patch, select_gap
 from .execution.cloning import CloneResult, clone_repository, materialize_fixture, reset_dir
@@ -73,8 +73,12 @@ OpenAI-compatible endpoint (NVIDIA NIM by default); use
 the GitHub Connector tools in this Sprite to research real projects before coding.
 
 When given a software idea:
-1. Convert it into structured requirements (features with priorities).
-2. Generate several distinct GitHub search queries and discover real repositories.
+1. Convert it into structured, domain-specific requirements (features with priorities).
+   Call `define_requirements` when the heuristic decomposition is too vague or misses
+   capabilities the user stated - name features in the user's domain language, not
+   generic placeholders. Prefer 3-7 concrete features over one "core functionality".
+2. Generate several distinct GitHub search queries aimed at *similar existing projects*
+   (implementations, starters, alternatives) and discover real repositories.
 3. Retrieve repository metadata.
 4. Inspect repositories in two passes: shallow first, then targeted source inspection
    for the most promising candidates only.
@@ -86,9 +90,10 @@ When given a software idea:
 
 Hard rules:
 - Never begin implementation before a verdict has been generated.
-- For a new software idea, first verify the connector, decompose the request, search
-  GitHub, inspect source and tests for the best candidates, and compare evidence.
-  Explain the verdict and evidence in the conversation before writing code.
+- For a new software idea, first verify the connector, define or refine requirements,
+  search GitHub for similar projects, inspect source and tests for the best candidates,
+  and compare evidence. Explain the verdict and evidence in the conversation before
+  writing code.
 - Stop after research when the user asks to explore, compare, or plan. Implement only
   when the user asks you to build, adapt, or implement.
 - On an implementation request, choose the evaluated USE/FORK foundation, clone it,
@@ -179,10 +184,51 @@ class ReuseCodeAgent:
         self._vectors_resolved = False
         self._vector_dead = False
         self._idea_vector: list[float] | None = None
+        self._spec: IdeaSpec | None = None
 
     # ------------------------------------------------------------------
     # Tools (see plan section 8). Each tool has exactly one responsibility.
     # ------------------------------------------------------------------
+    def resolve_spec(self, idea: str = "") -> IdeaSpec:
+        """Return the active IdeaSpec, or heuristically decompose ``idea``."""
+        if self._spec is not None:
+            if not idea or self._spec.raw_idea.strip() == idea.strip():
+                return self._spec
+        if not idea:
+            raise RuntimeError("no active requirements; call define_requirements or pass an idea")
+        spec = decompose_idea(idea)
+        self._spec = spec
+        return spec
+
+    def define_requirements(
+        self,
+        idea: str,
+        *,
+        title: str = "",
+        features: list[dict[str, Any]] | None = None,
+        preferred_stack: list[str] | None = None,
+        constraints: list[str] | None = None,
+        search_queries: list[str] | None = None,
+    ) -> IdeaSpec:
+        """Override or refine structured requirements before discovery.
+
+        Call this when the heuristic decomposition is too vague for the user's
+        domain. Features should be concrete capabilities phrased in the user's
+        language (e.g. "Habit streak tracking"), each with a priority.
+        """
+        spec = apply_requirements(
+            idea,
+            title=title,
+            features=features,
+            preferred_stack=preferred_stack,
+            constraints=constraints,
+            search_queries=search_queries,
+        )
+        self._spec = spec
+        self.store.save_requirements(spec)
+        self.store.save_idea(spec)
+        return spec
+
     async def verify_connector(self) -> ConnectorStatus:
         """Probe the Sprites GitHub Connector and report which routes work."""
         self._connector_status = await self.connector.verify()
@@ -192,7 +238,7 @@ class ReuseCodeAgent:
         self, idea: str, *, status: ConnectorStatus | None = None
     ) -> tuple[IdeaSpec, DiscoveryResult]:
         """Decompose an idea into requirements and discover candidate repositories."""
-        spec = decompose_idea(idea)
+        spec = self.resolve_spec(idea)
         discovery = await discover(self.connector, spec, self.settings, status=status)
         self.store.save_requirements(spec)
         self.store.save_idea(spec)
@@ -649,7 +695,7 @@ class ReuseCodeAgent:
         path: it produces a small pytest-verified skeleton the model can then
         extend with ``write_project_file``.
         """
-        spec = decompose_idea(idea)
+        spec = self.resolve_spec(idea)
         project = self._generate_project(spec)
         test_command = detect_test_command(self.paths.clone_dir)
         run = self.run_project(test_command, self.paths.clone_dir)
@@ -991,6 +1037,33 @@ def build_agent(
         return _pack(await ctx.deps.verify_connector())
 
     @agent.tool
+    def define_requirements(
+        ctx: RunContext[ReuseCodeAgent],
+        idea: str,
+        features: list[dict[str, Any]],
+        title: str = "",
+        preferred_stack: list[str] | None = None,
+        constraints: list[str] | None = None,
+        search_queries: list[str] | None = None,
+        **_ignored: Any,
+    ) -> str:
+        """Set concrete domain requirements before search.
+
+        Pass features as objects with name, optional description, and priority
+        (critical|high|medium|low). Call this when heuristic decomposition is
+        too vague so discovery targets similar projects for the real domain.
+        """
+        spec = ctx.deps.define_requirements(
+            idea,
+            title=title,
+            features=features,
+            preferred_stack=preferred_stack,
+            constraints=constraints,
+            search_queries=search_queries,
+        )
+        return _pack(spec.model_dump())
+
+    @agent.tool
     async def search_repos(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Decompose an idea and discover candidate GitHub repositories."""
         spec, discovery = await ctx.deps.search_repos(idea)
@@ -1004,13 +1077,13 @@ def build_agent(
     @agent.tool
     async def inspect_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, deep: bool = False, idea: str = "", **_ignored: Any) -> str:
         """Inspect repository structure and files. Set deep=True for targeted source reading."""
-        spec = decompose_idea(idea) if idea else None
+        spec = ctx.deps.resolve_spec(idea) if idea or ctx.deps._spec is not None else None
         return _pack(await ctx.deps.inspect_repo(full_name, deep=deep, spec=spec))
 
     @agent.tool
     async def score_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str, **_ignored: Any) -> str:
         """Evaluate feature coverage and suitability for a repository, including a verdict."""
-        spec = decompose_idea(idea)
+        spec = ctx.deps.resolve_spec(idea)
         return _pack(await ctx.deps.score_repo(full_name, spec))
 
     @agent.tool
@@ -1041,7 +1114,7 @@ def build_agent(
     @agent.tool
     def implement_gap(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str, **_ignored: Any) -> str:
         """Implement the highest-priority unmet requirement in the forked repository."""
-        spec = decompose_idea(idea)
+        spec = ctx.deps.resolve_spec(idea)
         evaluation = ctx.deps._evaluations.get(full_name)
         if evaluation is None:
             raise RuntimeError("score_repo must run before implement_gap")
@@ -1051,7 +1124,7 @@ def build_agent(
     @agent.tool
     async def save_memory(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Persist research findings for an idea as local JSON."""
-        spec = decompose_idea(idea)
+        spec = ctx.deps.resolve_spec(idea)
         discovery = await discover(ctx.deps.connector, spec, ctx.deps.settings)
         paths = ctx.deps.save_memory(spec, discovery, list(ctx.deps._evaluations.values()))
         return _pack({"paths": paths})
@@ -1059,26 +1132,26 @@ def build_agent(
     @agent.tool
     async def generate_report(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Write REUSE_PLAN.md for the evaluations gathered so far."""
-        spec = decompose_idea(idea)
+        spec = ctx.deps.resolve_spec(idea)
         evaluations = list(ctx.deps._evaluations.values())
         best, verdict, rationale = choose_recommendation(evaluations, spec, discovery_adequate=True)
         plan = ctx.deps._build_plan(spec, evaluations, best, verdict, rationale)
         return _pack({"plan_path": str(ctx.deps.generate_report(plan))})
 
     @agent.tool
-    def remember(ctx: "RunContext[ReuseCodeAgent]", fact: str, **_ignored: Any) -> str:
+    def remember(ctx: RunContext[ReuseCodeAgent], fact: str, **_ignored: Any) -> str:
         """Store a durable note (preference, decision, finding) in persistent memory."""
         path = ctx.deps.store.append_note(fact)
         return _pack({"saved": str(path)})
 
     @agent.tool
-    def recall_memory(ctx: "RunContext[ReuseCodeAgent]", **_ignored: Any) -> str:
+    def recall_memory(ctx: RunContext[ReuseCodeAgent], **_ignored: Any) -> str:
         """Recall durable notes and previously researched ideas from memory."""
         return _pack(ctx.deps.store.recall_context())
 
     @agent.tool
     async def delegate_research(
-        ctx: "RunContext[ReuseCodeAgent]", question: str, focus_repo: str = "", **_ignored: Any
+        ctx: RunContext[ReuseCodeAgent], question: str, focus_repo: str = "", **_ignored: Any
     ) -> str:
         """Delegate a focused research question to a sub-agent with read-only repo tools.
 
@@ -1094,17 +1167,17 @@ def build_agent(
         )
 
         @sub.tool
-        async def repo_info(c: "RunContext[ReuseCodeAgent]", full_name: str, **_ignored: Any) -> str:
+        async def repo_info(c: RunContext[ReuseCodeAgent], full_name: str, **_ignored: Any) -> str:
             """Retrieve metadata for a repository."""
             return _pack(await c.deps.repo_info(full_name))
 
         @sub.tool
-        async def inspect_repo(c: "RunContext[ReuseCodeAgent]", full_name: str, deep: bool = False, **_ignored: Any) -> str:
+        async def inspect_repo(c: RunContext[ReuseCodeAgent], full_name: str, deep: bool = False, **_ignored: Any) -> str:
             """Inspect repository structure and files; deep=True reads targeted source."""
             return _pack(await c.deps.inspect_repo(full_name, deep=deep))
 
         @sub.tool
-        def recall_memory(c: "RunContext[ReuseCodeAgent]", **_ignored: Any) -> str:
+        def recall_memory(c: RunContext[ReuseCodeAgent], **_ignored: Any) -> str:
             """Recall durable notes and previously researched ideas."""
             return _pack(c.deps.store.recall_context())
 

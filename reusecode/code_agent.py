@@ -13,7 +13,6 @@ environment — virtualenv, clones, uncommitted edits — in a later process.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
@@ -319,13 +318,13 @@ def harness_available() -> bool:
 
 
 def build_coding_agent(
-    settings: "Settings",
+    settings: Settings,
     *,
     working_dir: str = DEFAULT_WORKING_DIR,
     sprite_id: str | None = None,
     sub_agents: bool = True,
     model: str | None = None,
-) -> "Agent":
+) -> Agent:
     """Build a Pydantic AI agent whose tools execute inside a Fly.io Sprite.
 
     ``sprite_id`` pins the Sprite name (default: a fresh ``pydantic-ai-*``
@@ -387,7 +386,7 @@ def build_coding_agent(
 
     @agent.tool
     async def create_sprite_checkpoint(
-        ctx: "RunContext[DeployState]",
+        ctx: RunContext[DeployState],
         comment: str = "Before code edits",
     ) -> CheckpointResult:
         """Snapshot the entire Sprite filesystem, packages and services.
@@ -399,7 +398,7 @@ def build_coding_agent(
 
     @agent.tool
     async def manage_sprite_service(
-        ctx: "RunContext",
+        ctx: RunContext,
         action: str,
         service_name: str = "web-app",
         cmd: str | None = None,
@@ -420,7 +419,7 @@ def build_coding_agent(
 
     @agent.tool
     async def inspect_sprite_service(
-        ctx: "RunContext[DeployState]",
+        ctx: RunContext[DeployState],
         service_name: str = "web-app",
         health_path: str = "/",
         tail_lines: int = 25,
@@ -446,11 +445,11 @@ def build_coding_agent(
 # -- workspace persistence -----------------------------------------------------
 
 
-def _workspace_ref_path(paths: "WorkspacePaths") -> Path:
+def _workspace_ref_path(paths: WorkspacePaths) -> Path:
     return paths.memory_dir / "code_workspace.json"
 
 
-def load_workspace_ref(paths: "WorkspacePaths") -> "WorkspaceRef | None":
+def load_workspace_ref(paths: WorkspacePaths) -> WorkspaceRef | None:
     """Load the persisted Sprite workspace ref, if any."""
     try:
         from pydantic_ai.workspaces import WorkspaceRef
@@ -469,7 +468,7 @@ def load_workspace_ref(paths: "WorkspacePaths") -> "WorkspaceRef | None":
     return None
 
 
-def save_workspace_ref(paths: "WorkspacePaths", ref: "WorkspaceRef | None") -> None:
+def save_workspace_ref(paths: WorkspacePaths, ref: WorkspaceRef | None) -> None:
     """Persist (or clear, when ``ref`` is None) the Sprite workspace ref."""
     path = _workspace_ref_path(paths)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -487,7 +486,7 @@ def save_workspace_ref(paths: "WorkspacePaths", ref: "WorkspaceRef | None") -> N
     path.write_text(json.dumps(data))
 
 
-def load_deploy_state(paths: "WorkspacePaths") -> DeployState:
+def load_deploy_state(paths: WorkspacePaths) -> DeployState:
     """Load persisted deploy state (e.g. last checkpoint id) for the workspace."""
     path = _workspace_ref_path(paths)
     if not path.exists():
@@ -499,7 +498,7 @@ def load_deploy_state(paths: "WorkspacePaths") -> DeployState:
         return DeployState()
 
 
-def save_deploy_state(paths: "WorkspacePaths", state: DeployState) -> None:
+def save_deploy_state(paths: WorkspacePaths, state: DeployState) -> None:
     """Persist deploy state next to the workspace ref."""
     path = _workspace_ref_path(paths)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -516,14 +515,14 @@ def save_deploy_state(paths: "WorkspacePaths", state: DeployState) -> None:
     path.write_text(json.dumps(data))
 
 
-def workspace_ref_of(result: Any) -> "WorkspaceRef | None":
+def workspace_ref_of(result: Any) -> WorkspaceRef | None:
     """Extract the WorkspaceRef from an agent run result, if present."""
     workspace = getattr(result, "workspace", None)
     ref = getattr(workspace, "ref", None) if workspace is not None else None
     return ref
 
 
-async def sprite_info_for_ref(ref: "WorkspaceRef | None") -> dict[str, str] | None:
+async def sprite_info_for_ref(ref: WorkspaceRef | None) -> dict[str, str] | None:
     """Reconnect to a workspace's Sprite and return ``{"name", "url"}``."""
     if ref is None:
         return None
@@ -546,11 +545,11 @@ async def sprite_info_for_ref(ref: "WorkspaceRef | None") -> dict[str, str] | No
 
 
 async def run_code_agent_turn(
-    agent: "Agent",
+    agent: Agent,
     message: str,
     *,
     message_history: list | None = None,
-    workspace_ref: "WorkspaceRef | None" = None,
+    workspace_ref: WorkspaceRef | None = None,
     usage_limits: Any = None,
     deps: Any = None,
 ):

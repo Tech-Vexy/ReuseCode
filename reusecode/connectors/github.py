@@ -28,6 +28,8 @@ import asyncio
 import base64
 import random
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
@@ -208,9 +210,16 @@ class _HttpConnector:
             retry_after = resp.headers.get("Retry-After")
             if retry_after:
                 try:
-                    return max(0.0, float(retry_after))
+                    return min(max(0.0, float(retry_after)), _MAX_RESET_WAIT)
                 except ValueError:
-                    pass
+                    try:
+                        retry_at = parsedate_to_datetime(retry_after)
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=UTC)
+                        delay = (retry_at - datetime.now(UTC)).total_seconds()
+                        return min(max(0.0, delay), _MAX_RESET_WAIT)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
             # GitHub signals rate limits with an absolute reset timestamp.
             reset = resp.headers.get("X-RateLimit-Reset")
             if reset and self._rate_limited(resp):

@@ -117,3 +117,13 @@ def test_parse_pytest_counts_extracts_totals():
 
 def test_parse_pytest_counts_handles_missing_summary():
     assert parse_pytest_counts("no tests ran") == (0, 0)
+
+
+def test_define_requirements_is_reused_by_resolve_spec(agent):
+    spec = agent.define_requirements(
+        "build a notes app",
+        title="Notes",
+        features=[{"name": "Markdown editing", "priority": "critical"}],
+    )
+    assert agent.resolve_spec("build a notes app") is spec
+    assert agent.resolve_spec("build a notes app").features[0].name == "Markdown editing"

@@ -6,6 +6,9 @@ exercised deterministically (backoff is zeroed out via ``backoff_base=0``).
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+
 import httpx
 import pytest
 
@@ -149,3 +152,16 @@ def test_retry_delay_honours_retry_after_header():
     connector = SpritesGitHubConnector(_settings(backoff_base=1.0))
     response = httpx.Response(429, headers={"Retry-After": "3"})
     assert connector._retry_delay(response, attempt=0) == 3.0
+
+
+def test_retry_delay_caps_retry_after_header():
+    connector = SpritesGitHubConnector(_settings(backoff_base=1.0))
+    response = httpx.Response(429, headers={"Retry-After": "3600"})
+    assert connector._retry_delay(response, attempt=0) == 60.0
+
+
+def test_retry_delay_accepts_http_date_retry_after():
+    connector = SpritesGitHubConnector(_settings(backoff_base=1.0))
+    retry_at = datetime.now(UTC) + timedelta(days=1)
+    response = httpx.Response(429, headers={"Retry-After": format_datetime(retry_at, usegmt=True)})
+    assert connector._retry_delay(response, attempt=0) == 60.0

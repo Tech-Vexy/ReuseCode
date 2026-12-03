@@ -40,6 +40,8 @@ def test_agent_instructions_encode_the_reuse_discipline():
     assert "discover before you generate" in AGENT_INSTRUCTIONS
     assert "Never begin implementation before a verdict" in AGENT_INSTRUCTIONS
     assert "README claim is NOT proof" in AGENT_INSTRUCTIONS
+    assert "define_requirements" in AGENT_INSTRUCTIONS
+    assert "similar existing projects" in AGENT_INSTRUCTIONS
 
 
 async def test_scripted_model_drives_the_tool_pipeline(tmp_path, monkeypatch):

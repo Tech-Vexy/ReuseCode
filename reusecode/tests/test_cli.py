@@ -138,7 +138,7 @@ def test_trim_history_json_passthrough():
 
 
 def test_update_session_index_upserts(tmp_path, monkeypatch):
-    from reusecode.main import _update_session_index, _session_index_path
+    from reusecode.main import _session_index_path, _update_session_index
 
     monkeypatch.setenv("REUSECODE_ROOT", str(tmp_path / "chats" / "s1"))
     _update_session_index("s1", "first title")
