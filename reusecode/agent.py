@@ -185,6 +185,8 @@ class ReuseCodeAgent:
         self._vector_dead = False
         self._idea_vector: list[float] | None = None
         self._spec: IdeaSpec | None = None
+        self._last_discovery: DiscoveryResult | None = None
+        self._last_plan: ReusePlan | None = None
 
     # ------------------------------------------------------------------
     # Tools (see plan section 8). Each tool has exactly one responsibility.
@@ -240,6 +242,8 @@ class ReuseCodeAgent:
         """Decompose an idea into requirements and discover candidate repositories."""
         spec = self.resolve_spec(idea)
         discovery = await discover(self.connector, spec, self.settings, status=status)
+        self._last_discovery = discovery
+        self._spec = spec
         self.store.save_requirements(spec)
         self.store.save_idea(spec)
         self.store.save_discovery(discovery)
@@ -452,6 +456,7 @@ class ReuseCodeAgent:
                 best, verdict, rationale = choose_recommendation(evaluations, spec, discovery_adequate=adequate)
 
             plan = self._build_plan(spec, evaluations, best, verdict, rationale)
+            self._last_plan = plan
             plan_path = self.generate_report(plan)
             emit("verdict", f"{verdict}: {rationale[:160]}")
 
@@ -492,6 +497,7 @@ class ReuseCodeAgent:
                         f" The top-scoring candidate ({best.full_name}) could not be built in this "
                         f"environment, so the verified foundation {fallback.full_name} was forked instead."
                     )
+                    self._last_plan = plan
                     plan_path = self.generate_report(plan)
 
         # ``watch.elapsed`` is only set when the timer's context exits, so the
@@ -664,6 +670,32 @@ class ReuseCodeAgent:
             risks=risks,
             next_steps=next_steps,
         )
+
+    def require_implementation_ready(self, action: str) -> None:
+        """Enforce the 'no implementation before verdict' rule in code.
+
+        Mutating tools call this before touching the project workspace. A plan
+        (written by ``generate_report`` or produced by the deterministic run)
+        is required, and ``InsufficientEvidence`` verdicts never authorize
+        mutation.
+        """
+        if self._last_plan is None:
+            raise RuntimeError(
+                f"{action} is blocked: produce a verdict with generate_report first"
+            )
+        if self._last_plan.recommended_verdict == "InsufficientEvidence":
+            raise RuntimeError(
+                f"{action} is blocked: the verdict is InsufficientEvidence"
+            )
+
+    def mark_verdict(self, verdict: str, *, rationale: str = "") -> None:
+        """Record an explicit verdict so implementation tools may run."""
+        if self._last_plan is not None and not rationale:
+            self._last_plan.recommended_verdict = verdict  # type: ignore[assignment]
+            return
+        spec = self._spec or IdeaSpec(raw_idea="")
+        plan = self._build_plan(spec, list(self._evaluations.values()), None, verdict, rationale)
+        self._last_plan = plan
 
     def _generate_project(self, spec: IdeaSpec):
         """Write a minimal working project for an idea with no reusable base.
@@ -931,8 +963,12 @@ def _model_spec_parts(spec: str) -> tuple[str, str]:
     return provider.strip().lower(), name.strip()
 
 
-def _resolve_agent_model(settings: Settings, override: object | None = None) -> object:
+def _resolve_agent_model(settings: Settings, override: object | None = None, task: object | None = None) -> Any:
     """Resolve the agent model to a pydantic-ai model object or spec string.
+
+    When ``task`` is a :class:`~reusecode.model_router.TaskType` and routing
+    is enabled (``REUSECODE_MODEL_ROUTING=1``, the default), the router picks
+    the best NIM model for that task type.
 
     Specs prefixed ``nvidia:`` or left unprefixed are built as an
     ``OpenAIChatModel`` pointed at ``settings.llm_base_url`` (NVIDIA NIM by
@@ -942,6 +978,19 @@ def _resolve_agent_model(settings: Settings, override: object | None = None) -> 
     """
     if override is not None and not isinstance(override, str):
         return override
+
+    # Task-aware routing: when a TaskType is given and routing is enabled,
+    # let the router pick the model before falling back to the configured spec.
+    if task is not None and getattr(settings, "model_routing", True):
+        try:
+            from .model_router import TaskType as _TT
+            from .model_router import build_nim_model, route_model, routing_enabled
+            if routing_enabled() and isinstance(task, _TT):
+                nim = route_model(task)
+                return build_nim_model(nim, settings)
+        except ImportError:
+            pass  # model_router not available; fall through to spec resolution
+
     spec = (
         override.strip()
         if isinstance(override, str) and override.strip()
@@ -970,7 +1019,7 @@ def _resolve_agent_model(settings: Settings, override: object | None = None) -> 
     )
 
 
-def _default_agent_model(settings: Settings) -> object:
+def _default_agent_model(settings: Settings) -> Any:
     """Pick the agent's model: ``REUSECODE_AGENT_MODEL`` or ``REUSECODE_MODEL``.
 
     ``REUSECODE_AGENT_MODEL`` accepts any pydantic-ai model string.
@@ -1089,11 +1138,13 @@ def build_agent(
     @agent.tool
     def clone_repo(ctx: RunContext[ReuseCodeAgent], full_name: str, **_ignored: Any) -> str:
         """Clone a repository into the Sprite workspace (only after a verdict)."""
+        ctx.deps.require_implementation_ready("clone_repo")
         return _pack(ctx.deps.clone_repo(full_name))
 
     @agent.tool
     def run_project(ctx: RunContext[ReuseCodeAgent], command: list[str], **_ignored: Any) -> str:
         """Execute an argument-list build/test command in the cloned project under the allow-list."""
+        ctx.deps.require_implementation_ready("run_project")
         return _pack(ctx.deps.run_project(command, ctx.deps.paths.clone_dir))
 
     @agent.tool
@@ -1104,16 +1155,19 @@ def build_agent(
     @agent.tool
     def write_project_file(ctx: RunContext[ReuseCodeAgent], relative_path: str, content: str, **_ignored: Any) -> str:
         """Create or edit a project file inside the cloned foundation. Never writes outside the project."""
+        ctx.deps.require_implementation_ready("write_project_file")
         return _pack(ctx.deps.write_project_file(relative_path, content))
 
     @agent.tool
     def scaffold_project(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Scaffold a new project from scratch (BUILD verdict: nothing reusable exists)."""
+        ctx.deps.require_implementation_ready("scaffold_project")
         return _pack(ctx.deps.scaffold_project(idea))
 
     @agent.tool
     def implement_gap(ctx: RunContext[ReuseCodeAgent], full_name: str, idea: str, **_ignored: Any) -> str:
         """Implement the highest-priority unmet requirement in the forked repository."""
+        ctx.deps.require_implementation_ready("implement_gap")
         spec = ctx.deps.resolve_spec(idea)
         evaluation = ctx.deps._evaluations.get(full_name)
         if evaluation is None:
@@ -1125,7 +1179,10 @@ def build_agent(
     async def save_memory(ctx: RunContext[ReuseCodeAgent], idea: str, **_ignored: Any) -> str:
         """Persist research findings for an idea as local JSON."""
         spec = ctx.deps.resolve_spec(idea)
-        discovery = await discover(ctx.deps.connector, spec, ctx.deps.settings)
+        discovery = ctx.deps._last_discovery
+        if discovery is None:
+            discovery = await discover(ctx.deps.connector, spec, ctx.deps.settings)
+            ctx.deps._last_discovery = discovery
         paths = ctx.deps.save_memory(spec, discovery, list(ctx.deps._evaluations.values()))
         return _pack({"paths": paths})
 
@@ -1136,6 +1193,7 @@ def build_agent(
         evaluations = list(ctx.deps._evaluations.values())
         best, verdict, rationale = choose_recommendation(evaluations, spec, discovery_adequate=True)
         plan = ctx.deps._build_plan(spec, evaluations, best, verdict, rationale)
+        ctx.deps._last_plan = plan
         return _pack({"plan_path": str(ctx.deps.generate_report(plan))})
 
     @agent.tool
@@ -1159,7 +1217,7 @@ def build_agent(
         its context budget. The sub-agent shares this run's connector, caches
         and memory store.
         """
-        sub = Agent(
+        sub: Any = Agent(
             agent_model,
             deps_type=ReuseCodeAgent,
             instructions=SUBAGENT_INSTRUCTIONS,

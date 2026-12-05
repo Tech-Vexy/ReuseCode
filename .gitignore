@@ -35,3 +35,6 @@ work/
 .idea/
 .vscode/
 .DS_Store
+
+# Frontend dependencies
+frontend/node_modules/

@@ -26,9 +26,24 @@ agent = [
     "openai>=1.0",
     "google-genai>=1.0",
     "uvicorn>=0.30",
+    "fastmcp>=2.0",
 ]
 harness = [
     "pydantic-ai-harness[coder,sprites]>=0.77",
+]
+mcp = [
+    "fastmcp>=2.0",
+]
+websearch = [
+    # httpx is already in core dependencies; no additional package needed.
+    # This extra exists so pyproject.toml makes the optional dep explicit
+    # and tools like pip-audit can reason about it.
+    "httpx>=0.27",
+]
+preview = [
+    # httpx is already in core dependencies; listed here for clarity.
+    # The Fly Machines API is called directly via httpx — no extra SDK needed.
+    "httpx>=0.27",
 ]
 dev = [
     "pytest>=8.0",
@@ -51,6 +66,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["reusecode"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"reusecode/static" = "reusecode/static"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

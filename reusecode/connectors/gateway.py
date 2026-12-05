@@ -136,3 +136,43 @@ async def discover_gemini_gateway(client: httpx.AsyncClient | None = None) -> st
     connector (AI Inference → Gemini) is not granted to this Sprite.
     """
     return await discover_connector_gateway("gemini", client=client)
+
+
+async def discover_tavily_gateway(client: httpx.AsyncClient | None = None) -> str | None:
+    """Discover the Tavily connector's gateway URL from inside a Sprite.
+
+    Returns ``None`` when not running inside a Sprite or when the Tavily
+    connector is not granted to this Sprite's access policy.
+    """
+    return await discover_connector_gateway("tavily", client=client)
+
+
+# Provider slugs the Sprites connector catalog may use for Fly.io.
+_FLY_PROVIDER_NAMES = ("fly", "flyio", "fly_io")
+
+
+async def discover_fly_gateway(client: httpx.AsyncClient | None = None) -> str | None:
+    """Discover the Fly.io connector's gateway URL from inside a Sprite.
+
+    Tries the known provider slugs in order and returns the first granted
+    gateway. Returns ``None`` when not running inside a Sprite or when no
+    Fly.io connector is granted to this Sprite's access policy.
+    """
+    owns = client is None
+    http = client or httpx.AsyncClient(timeout=15.0)
+    try:
+        # One list call, then match each candidate provider slug locally.
+        resp = await http.get(GATEWAY_LIST_URL, headers={"Accept": "application/json"})
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+        for name in _FLY_PROVIDER_NAMES:
+            found = _extract_connector_gateway(payload, name)
+            if found:
+                return found
+        return None
+    except (httpx.HTTPError, ValueError):
+        return None
+    finally:
+        if owns:
+            await http.aclose()

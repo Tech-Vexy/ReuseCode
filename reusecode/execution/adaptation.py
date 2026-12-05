@@ -252,7 +252,7 @@ def apply_patch(edits: list[FileEdit], root: str | Path) -> list[str]:
     written: list[str] = []
     for edit in edits:
         target = (root / edit.path).resolve()
-        if not str(target).startswith(str(root)):
+        if not target.is_relative_to(root):
             raise ValueError(f"refusing to write outside the repository: {edit.path}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(edit.content, encoding="utf-8")

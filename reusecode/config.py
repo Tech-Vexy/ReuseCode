@@ -207,6 +207,132 @@ class Settings(BaseModel):
     history_max_messages: int = Field(default_factory=lambda: _env_int("REUSECODE_HISTORY_MAX_MESSAGES", 80))
     history_max_chars: int = Field(default_factory=lambda: _env_int("REUSECODE_HISTORY_MAX_CHARS", 300_000))
 
+    # --- Coding-agent capabilities (pydantic-ai-harness) ---------------------
+    # Give the Sprite a desktop (X11) so the ComputerUse capability can see
+    # and control the screen. Off by default: a desktop costs extra resources.
+    computer_use: bool = Field(default_factory=lambda: _env_bool("REUSECODE_COMPUTER_USE", False))
+    # Comma-separated harness capabilities enabled on the coding agent.
+    # Supported: current_time, detect_loops, report_tool_errors,
+    # tool_output_limits, planning. "none"/"" disables all.
+    agent_capabilities: str = Field(
+        default_factory=lambda: os.environ.get(
+            "REUSECODE_AGENT_CAPABILITIES",
+            "current_time,detect_loops,report_tool_errors,tool_output_limits",
+        ).strip()
+    )
+    # Register the ReuseCode research tools (discovery/evaluation) on the
+    # coding agent so it can research before writing code.
+    code_agent_research_tools: bool = Field(
+        default_factory=lambda: _env_bool("REUSECODE_CODE_AGENT_RESEARCH_TOOLS", True)
+    )
+
+    # --- MCP tool servers --------------------------------------------------
+    # JSON-encoded list of MCP server specs passed directly to the harness
+    # McpServers capability. Each entry is a dict accepted by McpServers, e.g.:
+    #   '[{"type":"stdio","cmd":"uvx","args":["mcp-server-brave-search"]}]'
+    # When empty or absent, no MCP servers are loaded.
+    mcp_servers: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_MCP_SERVERS", "").strip()
+    )
+
+    # --- Web search --------------------------------------------------------
+    # Provider for the built-in web_search agent tool.
+    # Supported: "auto" (default), "brave", "tavily", "tavily_gateway".
+    # "auto" prefers the Sprites Tavily connector gateway — keyless inside a
+    # Sprite — then falls back to keyed Tavily/Brave. Set to "" to disable.
+    web_search_provider: str = Field(
+        default_factory=lambda: os.environ.get(
+            "REUSECODE_WEB_SEARCH_PROVIDER", "auto"
+        ).strip().lower()
+    )
+    # API key for the web search provider. Accepts BRAVE_API_KEY,
+    # TAVILY_API_KEY, or the generic REUSECODE_WEB_SEARCH_API_KEY. Not needed
+    # when the Sprites Tavily connector is granted to the Sprite.
+    web_search_api_key: str | None = Field(
+        default_factory=lambda: (
+            os.environ.get("REUSECODE_WEB_SEARCH_API_KEY")
+            or os.environ.get("BRAVE_API_KEY")
+            or os.environ.get("TAVILY_API_KEY")
+            or None
+        )
+    )
+    # Sprites Tavily connector gateway URL for web search inside a Sprite.
+    # Accepts REUSECODE_TAVILY_GATEWAY_URL; when empty, the gateway is
+    # auto-discovered via /v1/gateway/list (Sprite request signature only).
+    tavily_gateway_url: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_TAVILY_GATEWAY_URL", "").strip()
+    )
+
+    # --- Model routing -------------------------------------------------------
+    # Set to "0" to disable task-aware routing and use a single model.
+    model_routing: bool = Field(
+        default_factory=lambda: _env_bool("REUSECODE_MODEL_ROUTING", True)
+    )
+    # Per-task model overrides: REUSECODE_MODEL_<TASK> env vars are read
+    # directly by the router (see reusecode/model_router.py). The settings
+    # object documents the keys here for discoverability.
+    # e.g. REUSECODE_MODEL_CODING=kimi-k3.1-pro
+    #      REUSECODE_MODEL_FAST=glm-5.3-flash
+    #      REUSECODE_MODEL_REASONING=mistral-large-4-1t-a52b
+    #      REUSECODE_MODEL_RESEARCH=nemotron-3.5-super-vl-120b-a12b
+    #      REUSECODE_MODEL_VISION=nemotron-3.5-super-vl-120b-a12b
+    #      REUSECODE_MODEL_LONG_CONTEXT=kimi-k3.1-pro
+    #      REUSECODE_MODEL_SMALL_CODING=nemotron-3.5-bolt-e4b
+    #      REUSECODE_MODEL_FLASH=minimax-m3.1-flash
+    #      REUSECODE_MODEL_LIGHTWEIGHT=nemotron-3.5-lightning-30b-a3b
+    #      REUSECODE_MODEL_THINKING=inkling-2-small
+
+    # --- Fly.io Machines preview -------------------------------------------
+    # Master switch for the preview_deploy/preview_destroy agent tools.
+    # Credentials resolve lazily on first use (see FlyMachinesClient):
+    # REUSECODE_FLY_GATEWAY_URL → FLY_API_TOKEN/REUSECODE_FLY_API_TOKEN →
+    # Sprites Fly-connector auto-discovery inside a Sprite.
+    fly_preview_enabled: bool = Field(
+        default_factory=lambda: _env_bool("REUSECODE_FLY_PREVIEW", True)
+    )
+    # Sprites Fly.io connector gateway URL. When empty and no API token is
+    # set, the gateway is auto-discovered via /v1/gateway/list (works only
+    # inside a Sprite — no access token needs to be configured there).
+    fly_gateway_url: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_FLY_GATEWAY_URL", "").strip()
+    )
+    # API token for the Fly.io Machines API (api.machines.dev). Accepts
+    # FLY_API_TOKEN or REUSECODE_FLY_API_TOKEN — only needed outside a Sprite
+    # or when the Fly.io connector is not granted.
+    fly_api_token: str | None = Field(
+        default_factory=lambda: (
+            os.environ.get("REUSECODE_FLY_API_TOKEN")
+            or os.environ.get("FLY_API_TOKEN")
+            or None
+        )
+    )
+    # Direct Machines API base override (mainly for testing/proxies).
+    fly_machines_api_base: str = Field(
+        default_factory=lambda: os.environ.get(
+            "REUSECODE_FLY_API_BASE", "https://api.machines.dev/v1"
+        ).strip()
+    )
+    # Fly.io app name that owns the preview Machines. Must already exist
+    # (created once with `fly apps create`). Defaults to the main app name.
+    fly_app_name: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_FLY_APP_NAME", "reusecode-preview")
+    )
+    # Fly.io org slug for Machine operations (e.g. "personal").
+    fly_org_slug: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_FLY_ORG_SLUG", "personal")
+    )
+    # Fly region to place preview Machines in.
+    fly_preview_region: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_FLY_PREVIEW_REGION", "iad")
+    )
+    # Docker image used for preview Machines. Must expose a web server on
+    # port 8080. Defaults to a minimal Python image that the agent populates.
+    fly_preview_image: str = Field(
+        default_factory=lambda: os.environ.get(
+            "REUSECODE_FLY_PREVIEW_IMAGE", "ghcr.io/superfly/flyio-preview:latest"
+        )
+    )
+
     # --- Fly.io Sprites -----------------------------------------------------
     # Token for the Sprites control-plane API (api.sprites.dev). Accepts
     # SPRITE_TOKEN, SPRITES_TOKEN, SPRITES_API_TOKEN or SPRITE_API_TOKEN. Only needed on the
@@ -285,10 +411,15 @@ class Settings(BaseModel):
 
     def redacted(self) -> dict:
         """Return a loggable view of the settings with secrets removed."""
-        return self.model_dump(mode="json", exclude={"github_token", "sprite_token", "llm_api_key"}) | {
-            "github_token": "<redacted>" if self.github_token else None,
-            "sprite_token": "<redacted>" if self.sprite_token else None,
-            "llm_api_key": "<redacted>" if self.llm_api_key else None,
+        secret_fields = {
+            "github_token",
+            "sprite_token",
+            "llm_api_key",
+            "fly_api_token",
+            "web_search_api_key",
+        }
+        return self.model_dump(mode="json", exclude=secret_fields) | {
+            name: "<redacted>" if getattr(self, name) else None for name in secret_fields
         }
 
     @classmethod

@@ -134,3 +134,24 @@ def test_page_keeps_javascript_escapes_raw() -> None:
     # newline and the embedded JavaScript fails to parse.
     assert "indexOf('\\n\\n')" in _CHAT_PAGE
     assert ".split('\\n')" in _CHAT_PAGE
+
+
+def test_built_static_index_and_assets_are_served(web_url: str) -> None:
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "static"
+    index_file = static_dir / "index.html"
+    assert index_file.is_file()
+    html = index_file.read_text(encoding="utf-8")
+    assert '<div id="root"></div>' in html
+
+    js_assets = list(static_dir.glob("index-*.js"))
+    css_assets = list(static_dir.glob("index-*.css"))
+    assert js_assets and css_assets
+
+    asset_resp = httpx.get(f"{web_url}/assets/{css_assets[0].name}", timeout=5)
+    assert asset_resp.status_code == 200
+    assert "text/css" in asset_resp.headers["content-type"]
+
+    traversal = httpx.get(f"{web_url}/assets/../main.py", timeout=5)
+    assert traversal.status_code == 404

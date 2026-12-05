@@ -73,12 +73,18 @@ installs Pydantic AI and the OpenAI client used to reach the model endpoint.
 
 ### Start the web service (recommended)
 
-Open <http://localhost:8090> for a multi-turn coding-agent workspace. The model
-and its research and coding tools run inside the Sprite. The browser does not
-handle provider or Sprite API tokens. The agent talks to an OpenAI-compatible
-endpoint — NVIDIA NIM (`https://integrate.api.nvidia.com/v1`) by default — so
-for a local web session configure the model and Sprite credentials in the
-server environment:
+Open <http://localhost:8090> for a multi-turn coding-agent workspace. When the
+frontend bundle is built (`frontend/` → `reusecode/static/`, or the Docker
+image), the page is a full IDE: chat panel, Sprite workspace file tree with
+read/write editor (`GET /api/workspace/files`, `GET /api/workspace/read`,
+`POST /api/workspace/write`),
+and a browser terminal bridged to a Sprite shell over `/api/terminal`
+(WebSocket). Without the bundle it falls back to the simpler chat page. The
+model and its research and coding tools run inside the Sprite. The browser
+does not handle provider or Sprite API tokens. The agent talks to an
+OpenAI-compatible endpoint — NVIDIA NIM (`https://integrate.api.nvidia.com/v1`)
+by default — so for a local web session configure the model and Sprite
+credentials in the server environment:
 
 ```bash
 export SPRITE_TOKEN="<your Sprites API token>"
@@ -112,7 +118,10 @@ curl http://localhost:8090/api/run \
 `GET /healthz` is a simple health check. `POST /api/run` is currently unauthenticated
 and returns the deterministic research report. Browser chat uses
 same-origin requests and never receives server secrets. The chat response
-streams its tool activity over Server-Sent Events.
+streams its tool activity over Server-Sent Events. Workspace file endpoints
+scope every path under the session's Sprite project root and reject `.env`,
+`.git`, `node_modules` and paths outside the workspace; editor writes are
+capped at 500 KB and go through a temp-file rename inside the Sprite.
 
 The optional Pydantic AI web UI is available with
 `reusecode web --engine pydantic-ai` when the `.[agent]` extra is installed.
@@ -485,6 +494,53 @@ verification fails, so broken deploys rewind in place. When a session ends,
 the Sprite's live URL is printed (it stays asleep at zero compute cost until a
 request arrives); `--public-url` switches the URL from private (Bearer token)
 to public browser access via `PUT /v1/sprites/{name}` `url_settings.auth`.
+
+#### Web search
+
+The coding agent gets a `web_search` tool for current information (docs,
+changelogs, ecosystem comparisons). `REUSECODE_WEB_SEARCH_PROVIDER` selects
+the backend: `auto` (default) prefers the Sprites **Tavily connector**
+gateway — keyless inside a Sprite, auto-discovered via `/v1/gateway/list` —
+then falls back to a keyed Tavily or Brave API. Set
+`REUSECODE_WEB_SEARCH_API_KEY` (or `TAVILY_API_KEY`/`BRAVE_API_KEY`) for the
+keyed providers, `REUSECODE_TAVILY_GATEWAY_URL` to pin the connector gateway,
+or `""` to disable the tool.
+
+#### Fly.io preview deployments
+
+For web projects the agent can call `preview_deploy` to run the app on a
+temporary Fly Machine and return a public HTTPS URL, then `preview_destroy`
+to delete it (the instructions require destroying previews so leaked Machines
+don't keep billing). Credentials resolve lazily: `REUSECODE_FLY_GATEWAY_URL`
+→ `FLY_API_TOKEN`/`REUSECODE_FLY_API_TOKEN` → Sprites Fly-connector
+auto-discovery inside a Sprite. `REUSECODE_FLY_PREVIEW=0` disables both tools;
+`REUSECODE_FLY_APP_NAME` (default `reusecode-preview`, must already exist),
+`REUSECODE_FLY_ORG_SLUG`, `REUSECODE_FLY_PREVIEW_IMAGE` and
+`REUSECODE_FLY_API_BASE` tune the deployment. Requires the `.[preview]` extra
+conceptually — it only needs `httpx`, already a core dependency.
+
+#### Task-aware model routing
+
+`REUSECODE_MODEL_ROUTING` (default on) maps task types to the best model on
+the NVIDIA NIM roster — e.g. `glm-5.3-flash` for fast checks,
+`kimi-k3.1-pro` for coding and 1M-token context, `mistral-large-4-1t-a52b`
+for deep reasoning, `nemotron-3.5-super-vl-120b-a12b` for research/vision.
+The coding agent can also switch mid-turn with the `select_model` tool.
+Override any task with `REUSECODE_MODEL_<TASK>` (e.g.
+`REUSECODE_MODEL_CODING=kimi-k3.1-pro`); `REUSECODE_MODEL_ROUTING=0` disables
+routing entirely. See [`model_router.py`](reusecode/model_router.py) for the
+full roster.
+
+#### MCP servers, capabilities and computer use
+
+`REUSECODE_MCP_SERVERS` accepts a JSON list of MCP server specs (e.g.
+`'[{"type":"stdio","cmd":"uvx","args":["mcp-server-brave-search"]}]'`) that
+are attached to the harness `McpServers` capability — requires the `mcp`
+extra (`fastmcp`). `REUSECODE_AGENT_CAPABILITIES` is a comma-separated list
+enabling harness capabilities such as `current_time`, `detect_loops`,
+`report_tool_errors`, `tool_output_limits` and `planning` (`"none"` disables
+all). `REUSECODE_COMPUTER_USE=1` gives the Sprite an X11 desktop and the
+`computer` tool so the agent can see and control the screen.
 
 ### Running locally
 

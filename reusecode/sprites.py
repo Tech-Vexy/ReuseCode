@@ -235,11 +235,11 @@ class SpritesClient:
                 duration_seconds=transport.duration_seconds,
             )
         try:
-            stdout = await self.read_file(name, stdout_path)
+            stdout = await self.read_file(name, stdout_path, max_bytes=512_000)
         except SpritesError:
             stdout = b""
         try:
-            stderr = await self.read_file(name, stderr_path)
+            stderr = await self.read_file(name, stderr_path, max_bytes=512_000)
         except SpritesError:
             stderr = b""
         for path in (stdout_path, stderr_path):
@@ -312,7 +312,7 @@ class SpritesClient:
             content=content,
         )
 
-    async def read_file(self, name: str, path: str, *, working_dir: str = "/") -> bytes:
+    async def read_file(self, name: str, path: str, *, working_dir: str = "/", max_bytes: int | None = None) -> bytes:
         resp = await self._request(
             "GET",
             f"/v1/sprites/{name}/fs/read",
@@ -320,7 +320,10 @@ class SpritesClient:
         )
         if resp.status_code == 404:
             raise SpritesError(f"file not found in sprite: {path}")
-        return resp.content
+        content = resp.content
+        if max_bytes is not None and len(content) > max_bytes:
+            return content[:max_bytes]
+        return content
 
     async def delete_path(self, name: str, path: str, *, working_dir: str = "/") -> None:
         await self._request(

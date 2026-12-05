@@ -148,7 +148,7 @@ def materialize_fixture(
 
     for rel, content in files.items():
         target = (dest / rel).resolve()
-        if not str(target).startswith(str(dest.resolve())):  # path traversal guard
+        if not target.is_relative_to(dest.resolve()):  # path traversal guard
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")

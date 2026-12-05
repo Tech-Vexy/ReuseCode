@@ -355,7 +355,7 @@ def shallow_inspect_local(root, metadata: RepoMetadata, settings: Settings) -> I
             break
         if path.is_symlink():
             target = path.resolve()
-            if not str(target).startswith(str(root)):  # symlink escape
+            if not target.is_relative_to(root):  # symlink escape
                 result.notes.append(f"Ignored symlink escaping the repository: {path.relative_to(root)}")
                 continue
         rel = path.relative_to(root).as_posix()

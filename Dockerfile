@@ -14,6 +14,14 @@
 #   docker run --rm reusecode verify
 #   docker run --rm reusecode run "an idea"
 
+FROM node:22-alpine AS frontend
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci
+COPY frontend ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 # Unbuffered output, no .pyc files, clean pip.
@@ -31,6 +39,8 @@ WORKDIR /app
 # Layer packaging metadata before source so dependency layers cache well.
 COPY pyproject.toml README.md ./
 COPY reusecode ./reusecode
+COPY --from=frontend /reusecode/static ./reusecode/static
+RUN chmod -R a+rX /app/reusecode/static
 
 # Install into the system interpreter, including the `agent` extra so both
 # the builtin and pydantic-ai web engines are available.

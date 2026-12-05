@@ -10,14 +10,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import shlex
+import socket
+import struct
 import sys
 import threading
+from collections.abc import Iterable
 from datetime import UTC
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from .agent import ReuseCodeAgent
 from .chat_page import CHAT_PAGE as _CHAT_PAGE
@@ -327,13 +334,11 @@ async def _run_sprite_agent(
 
     # Forward Gemini connector overrides too: when set, the Sprite-side agent
     # can prefer the Gemini Sprites Connector gateway over the LLM endpoint.
+    google_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
     if settings.gemini_gateway_url:
         _llm_extra = {"REUSECODE_GEMINI_GATEWAY_URL": settings.gemini_gateway_url}
-    elif os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
-        _llm_extra = {
-            "GOOGLE_API_KEY": os.environ.get("GOOGLE_API_KEY")
-            or os.environ.get("GEMINI_API_KEY", "")
-        }
+    elif google_key:
+        _llm_extra = {"GOOGLE_API_KEY": google_key}
     else:
         _llm_extra = {}
 
@@ -419,8 +424,10 @@ def _flow_content_text(content: object) -> str:
     """Flatten a ToolReturnPart content payload to plain text."""
     if isinstance(content, str):
         return content
+    if not isinstance(content, Iterable) or isinstance(content, (bytes, dict)):
+        return str(content)
     parts = []
-    for item in content or []:
+    for item in content:
         inner = getattr(item, "content", item)
         parts.append(inner if isinstance(inner, str) else str(inner))
     return "\n".join(parts)
@@ -540,6 +547,185 @@ async def _warm_sprite() -> dict:
         raise
     finally:
         await client.aclose()
+
+
+def _sprite_project_root(session_id: str) -> str:
+    return f"/work/chats/{_session_slug(session_id)}/project/selected-foundation"
+
+
+def _workspace_relative_path(raw_path: str) -> str:
+    """Validate a browser path before resolving it inside the project root."""
+    if not isinstance(raw_path, str) or not raw_path or len(raw_path) > 500:
+        raise ValueError("file path is required")
+    if raw_path.startswith(("/", "\\")) or "\\" in raw_path or "\x00" in raw_path:
+        raise ValueError("file path must be relative to the project workspace")
+    parts = raw_path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("file path must be a normalized relative path")
+    if any(
+        part == ".git" or part in {".venv", "node_modules", ".reusecode-venv"}
+        or part == ".env" or part.startswith(".env.")
+        for part in parts
+    ):
+        raise ValueError("that workspace path is not available in the editor")
+    return "/".join(parts)
+
+
+async def _list_sprite_workspace(session_id: str) -> list[dict]:
+    from .sprites import SpritesError
+
+    settings = Settings.from_env()
+    root = _sprite_project_root(session_id)
+    script = """import json,os,sys
+root=sys.argv[1]
+out=[]
+skip={'.git','.venv','node_modules','.reusecode-venv','__pycache__','.mypy_cache','.pytest_cache'}
+if os.path.isdir(root):
+  for current,dirs,files in os.walk(root,followlinks=False):
+    rel=os.path.relpath(current,root)
+    depth=0 if rel=='.' else rel.count(os.sep)+1
+    dirs[:]=[d for d in dirs if d not in skip and d!='.env' and not d.startswith('.env.') and not os.path.islink(os.path.join(current,d))] if depth<7 else []
+    if rel!='.': out.append({'path':rel.replace(os.sep,'/'),'type':'directory'})
+    for name in files:
+      path=os.path.join(current,name)
+      relative=os.path.relpath(path,root)
+      if name=='.env' or name.startswith('.env.') or os.path.islink(path): continue
+      size=os.path.getsize(path)
+      if size<=500000: out.append({'path':relative.replace(os.sep,'/'),'type':'file','size':size})
+    if len(out)>=2500: break
+print(json.dumps(out[:2500]))"""
+    client = _sprites_client()
+    try:
+        result = await client.exec(settings.sprite_name, ["python3", "-c", script, root], timeout=60)
+        if not result.ok:
+            if "FileNotFoundError" in result.stderr:
+                return []
+            raise SpritesError(result.stderr[-1000:] or "Could not list Sprite workspace")
+        parsed = json.loads(result.stdout or "[]")
+        return parsed if isinstance(parsed, list) else []
+    finally:
+        await client.aclose()
+
+
+async def _read_sprite_workspace_file(session_id: str, relative_path: str) -> str:
+    path = _workspace_relative_path(relative_path)
+    settings = Settings.from_env()
+    root = _sprite_project_root(session_id)
+    target = f"{root}/{path}"
+    client = _sprites_client()
+    try:
+        check = await client.exec(
+            settings.sprite_name,
+            ["python3", "-c", "import pathlib,sys; r=pathlib.Path(sys.argv[1]).resolve(); "
+             "p=pathlib.Path(sys.argv[2]).resolve(strict=True); "
+             "assert p.is_relative_to(r) and p.is_file() and p.stat().st_size<=500000" , root, target],
+            timeout=30,
+        )
+        if not check.ok:
+            raise ValueError("file is missing, too large, or outside the project workspace")
+        content = await client.read_file(settings.sprite_name, target, working_dir=root)
+        return content.decode("utf-8", errors="replace")
+    finally:
+        await client.aclose()
+
+
+async def _write_sprite_workspace_file(session_id: str, relative_path: str, content: str) -> None:
+    from .sprites import SpritesError
+
+    path = _workspace_relative_path(relative_path)
+    if not isinstance(content, str) or len(content.encode("utf-8")) > 500_000:
+        raise ValueError("file content exceeds the 500 KB editor limit")
+    settings = Settings.from_env()
+    root = _sprite_project_root(session_id)
+    script = """import os,pathlib,sys,tempfile
+root=pathlib.Path(sys.argv[1]).resolve()
+target=root/sys.argv[2]
+existing=target.parent
+while not existing.exists() and existing!=root: existing=existing.parent
+assert existing.resolve().is_relative_to(root)
+target.parent.mkdir(parents=True,exist_ok=True)
+assert target.parent.resolve().is_relative_to(root) and not target.is_symlink()
+data=sys.stdin.buffer.read(500001)
+assert len(data)<=500000
+fd,tmp=tempfile.mkstemp(prefix='.reusecode-',dir=target.parent)
+try:
+  with os.fdopen(fd,'wb') as output: output.write(data)
+  os.replace(tmp,target)
+finally:
+  if os.path.exists(tmp): os.unlink(tmp)"""
+    client = _sprites_client()
+    try:
+        result = await client.exec(
+            settings.sprite_name, ["python3", "-c", script, root, path],
+            stdin=content.encode("utf-8"), timeout=60,
+        )
+        if not result.ok:
+            raise SpritesError(result.stderr[-1000:] or "Could not save workspace file")
+    finally:
+        await client.aclose()
+
+
+async def _sprite_session_lease(session_id: str, *, release: bool = False) -> dict:
+    from .sprites import SpritesError
+
+    settings = Settings.from_env()
+    task_name = f"reusecode-{hashlib.sha256(_session_slug(session_id).encode()).hexdigest()[:24]}"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task_name):
+        raise ValueError("invalid Sprite session")
+    if release:
+        argv = ["curl", "--fail", "--silent", "--show-error", "--unix-socket", "/.sprite/api.sock",
+                "-X", "DELETE", f"http://sprite/v1/tasks/{task_name}"]
+    else:
+        argv = ["curl", "--fail", "--silent", "--show-error", "--unix-socket", "/.sprite/api.sock",
+                "-X", "PUT", f"http://sprite/v1/tasks/{task_name}",
+                "-H", "Content-Type: application/json", "-d", '{"expire":"5m"}']
+    client = _sprites_client()
+    try:
+        result = await client.exec(settings.sprite_name, argv, timeout=60)
+        if not result.ok:
+            raise SpritesError(result.stderr[-1000:] or "Could not update Sprite session lease")
+        return {"ok": True, "sprite": settings.sprite_name, "lease": "released" if release else "active"}
+    finally:
+        await client.aclose()
+
+
+def _read_ws_frame(stream) -> tuple[int, bytes]:
+    first = stream.read(2)
+    if len(first) != 2:
+        raise EOFError
+    opcode = first[0] & 0x0F
+    length = first[1] & 0x7F
+    if length == 126:
+        raw = stream.read(2)
+        if len(raw) != 2:
+            raise EOFError
+        length = struct.unpack("!H", raw)[0]
+    elif length == 127:
+        raw = stream.read(8)
+        if len(raw) != 8:
+            raise EOFError
+        length = struct.unpack("!Q", raw)[0]
+    if length > 1_000_000:
+        raise ValueError("terminal frame exceeds limit")
+    mask = stream.read(4) if first[1] & 0x80 else b""
+    payload = stream.read(length)
+    if len(payload) != length:
+        raise EOFError
+    if mask:
+        payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_frame(opcode: int, payload: bytes) -> bytes:
+    header = bytes([0x80 | opcode])
+    length = len(payload)
+    if length < 126:
+        header += bytes([length])
+    elif length < 65536:
+        header += bytes([126]) + struct.pack("!H", length)
+    else:
+        header += bytes([127]) + struct.pack("!Q", length)
+    return header + payload
 
 
 def _cmd_agent_chat(_args: argparse.Namespace) -> int:
@@ -743,6 +929,7 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
     from .code_agent import (
         DEFAULT_WORKING_DIR,
         build_coding_agent,
+        close_research_agent,
         harness_available,
         history_from_json,
         history_to_json,
@@ -782,6 +969,12 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
         "sprite_id": args.sprite,
         "sub_agents": not args.no_sub_agents,
     }
+    if getattr(args, "desktop", False):
+        agent_kwargs["computer_use"] = True
+    if getattr(args, "capabilities", None) is not None:
+        agent_kwargs["capabilities"] = args.capabilities
+    if getattr(args, "no_research_tools", False):
+        agent_kwargs["research_tools"] = False
     agent = build_coding_agent(settings, **agent_kwargs)
     workspace_ref = load_workspace_ref(paths)
     deploy_state = load_deploy_state(paths)
@@ -910,8 +1103,11 @@ def _cmd_code_agent(args: argparse.Namespace) -> int:
 
     if args.message:
         asyncio.run(_one_shot(args.message))
+        asyncio.run(close_research_agent(deploy_state))
         return 0
-    return asyncio.run(_interactive())
+    code = asyncio.run(_interactive())
+    asyncio.run(close_research_agent(deploy_state))
+    return code
 
 
 def _make_handler(page: str):
@@ -930,21 +1126,207 @@ def _make_handler(page: str):
             self.end_headers()
             self.wfile.write(body)
 
+        def _is_same_origin(self) -> bool:
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin", "")
+            return bool(host) and origin in {f"https://{host}", f"http://{host}"}
+
+        def _terminal_websocket(self) -> None:
+            if not self._is_same_origin():
+                self._send(401, b"same-origin browser connection required", "text/plain")
+                return
+            if self.headers.get("Upgrade", "").lower() != "websocket":
+                self._send(426, b"websocket upgrade required", "text/plain")
+                return
+            key = self.headers.get("Sec-WebSocket-Key", "")
+            if not key:
+                self._send(400, b"websocket key required", "text/plain")
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            session_id = _session_slug((query.get("session_id") or [""])[0])
+            terminal_id = (query.get("terminal_id") or [""])[0]
+            try:
+                rows = min(100, max(8, int((query.get("rows") or ["24"])[0])))
+                cols = min(300, max(20, int((query.get("cols") or ["80"])[0])))
+            except ValueError:
+                rows, cols = 24, 80
+
+            try:
+                from sprites import SpritesClient as SDKSpritesClient
+
+                settings = Settings.from_env()
+                if not settings.sprite_token:
+                    raise RuntimeError("Sprite API token is not configured")
+                sdk_client = SDKSpritesClient(
+                    token=settings.sprite_token,
+                    base_url=settings.sprites_api_base,
+                )
+                sprite = sdk_client.sprite(settings.sprite_name)
+            except Exception as exc:
+                self._send(503, json.dumps({"error": f"Sprite terminal unavailable: {exc}"}).encode(), "application/json")
+                return
+
+            accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            ).decode("ascii")
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+
+            send_lock = threading.Lock()
+
+            def send_frame(opcode: int, payload: bytes) -> None:
+                with send_lock:
+                    self.connection.sendall(_ws_frame(opcode, payload))
+
+            class TerminalOutput:
+                def write(self, data: bytes) -> int:
+                    if data:
+                        send_frame(2, data)
+                    return len(data)
+
+                def flush(self) -> None:
+                    return None
+
+            root = _sprite_project_root(session_id)
+            try:
+                active_sessions = {item.id for item in sprite.list_sessions()}
+                if terminal_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", terminal_id) and terminal_id in active_sessions:
+                    command = sprite.attach_session(terminal_id)
+                else:
+                    sprite.run("mkdir", "-p", root, timeout=30)
+                    command = sprite.command("bash", "-l", cwd=root, tty=True, tty_rows=rows, tty_cols=cols)
+                command.stdout = TerminalOutput()
+                command.stderr = command.stdout
+            except Exception as exc:
+                send_frame(1, json.dumps({"type": "terminal_error", "message": str(exc)}).encode())
+                send_frame(8, struct.pack("!H", 1011))
+                sdk_client.close()
+                return
+
+            def forward_terminal_info(raw: bytes) -> None:
+                try:
+                    info = json.loads(raw.decode("utf-8"))
+                    session_value = info.get("session_id") or info.get("id")
+                    if info.get("type") == "session_info" and session_value:
+                        send_frame(1, json.dumps({"type": "session_info", "id": str(session_value)}).encode())
+                except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+                    pass
+
+            async def relay_terminal() -> None:
+                from sprites.websocket import WSCommand
+
+                remote = WSCommand(command)
+                remote.text_message_handler = forward_terminal_info
+                frame_task = None
+                try:
+                    await remote.start()
+                    frame_task = asyncio.create_task(asyncio.to_thread(_read_ws_frame, self.rfile))
+                    remote_task = remote._io_task
+                    while remote_task is not None and not remote_task.done():
+                        done, _ = await asyncio.wait(
+                            {frame_task, remote_task}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if remote_task in done:
+                            break
+                        opcode, payload = frame_task.result()
+                        if opcode == 8:
+                            break
+                        if opcode == 9:
+                            send_frame(10, payload)
+                        elif opcode in {1, 2}:
+                            control = None
+                            if opcode == 1:
+                                try:
+                                    control = json.loads(payload.decode("utf-8"))
+                                except (UnicodeDecodeError, json.JSONDecodeError):
+                                    pass
+                            if isinstance(control, dict) and control.get("type") == "resize":
+                                new_cols = min(300, max(20, int(control.get("cols", cols))))
+                                new_rows = min(100, max(8, int(control.get("rows", rows))))
+                                await remote.resize(new_cols, new_rows)
+                            elif remote.ws is not None:
+                                await remote.ws.send(payload)
+                        frame_task = asyncio.create_task(asyncio.to_thread(_read_ws_frame, self.rfile))
+                except (EOFError, OSError, ValueError, RuntimeError) as exc:
+                    if not isinstance(exc, (EOFError, OSError)):
+                        try:
+                            send_frame(1, json.dumps({"type": "terminal_error", "message": str(exc)}).encode())
+                        except OSError:
+                            pass
+                finally:
+                    try:
+                        self.connection.shutdown(socket.SHUT_RD)
+                    except OSError:
+                        pass
+                    if frame_task is not None and not frame_task.done():
+                        frame_task.cancel()
+                        await asyncio.gather(frame_task, return_exceptions=True)
+                    await remote.close()
+                    try:
+                        exit_code = await remote.wait()
+                    except Exception:
+                        exit_code = -1
+                    try:
+                        send_frame(1, json.dumps({"type": "terminal_exit", "code": exit_code}).encode())
+                        send_frame(8, struct.pack("!H", 1000))
+                    except OSError:
+                        pass
+                    sdk_client.close()
+
+            asyncio.run(relay_terminal())
+
         def do_GET(self) -> None:  # noqa: N802
             # Strip any query string so /?  and / both serve the page.
             path = self.path.split("?", 1)[0]
             if path in {"/", "/index.html"}:
                 self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/api/terminal":
+                self._terminal_websocket()
+            elif path == "/api/workspace/files":
+                query = parse_qs(urlsplit(self.path).query)
+                session_id = (query.get("session_id") or [""])[0]
+                try:
+                    result = asyncio.run(_list_sprite_workspace(session_id))
+                    self._send(200, json.dumps({"files": result}).encode(), "application/json; charset=utf-8")
+                except Exception as exc:
+                    self._send(502, json.dumps({"error": str(exc)}).encode(), "application/json; charset=utf-8")
+            elif path == "/api/workspace/read":
+                query = parse_qs(urlsplit(self.path).query)
+                session_id = (query.get("session_id") or [""])[0]
+                relative_path = (query.get("path") or [""])[0]
+                try:
+                    content = asyncio.run(_read_sprite_workspace_file(session_id, relative_path))
+                    self._send(200, json.dumps({"path": relative_path, "content": content}).encode(), "application/json; charset=utf-8")
+                except ValueError as exc:
+                    self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json; charset=utf-8")
+                except Exception as exc:
+                    self._send(404, json.dumps({"error": str(exc)}).encode(), "application/json; charset=utf-8")
+            elif path.startswith("/assets/"):
+                asset_name = path.removeprefix("/assets/")
+                asset_path = Path(__file__).resolve().parent / "static" / asset_name
+                static_root = (Path(__file__).resolve().parent / "static").resolve()
+                try:
+                    resolved = asset_path.resolve(strict=True)
+                    if not resolved.is_relative_to(static_root) or not resolved.is_file():
+                        raise FileNotFoundError
+                    content_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+                    self._send(200, resolved.read_bytes(), content_type)
+                except (OSError, RuntimeError):
+                    self._send(404, b"not found", "text/plain; charset=utf-8")
             elif path == "/healthz":
                 self._send(200, b'{"status":"ok"}', "application/json")
-            elif self.path == "/api/sessions":
+            elif path == "/api/sessions":
                 try:
                     body = json.dumps({"sessions": asyncio.run(_list_sprite_sessions())}).encode("utf-8")
                     self._send(200, body, "application/json; charset=utf-8")
                 except Exception as exc:
                     body = json.dumps({"sessions": [], "error": str(exc)}).encode("utf-8")
                     self._send(502, body, "application/json; charset=utf-8")
-            elif self.path == "/api/warmup":
+            elif path == "/api/warmup":
                 # Fire-and-forget from the chat UI: wakes the Sprite and runs a
                 # trivial exec so the first real message doesn't pay cold-start.
                 try:
@@ -957,23 +1339,19 @@ def _make_handler(page: str):
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path not in {"/api/chat", "/api/run"}:
+            browser_paths = {
+                "/api/chat", "/api/workspace/write", "/api/session/heartbeat", "/api/session/end"
+            }
+            if self.path not in browser_paths | {"/api/run"}:
                 self._send(404, b"not found", "text/plain")
                 return
 
-            origin = self.headers.get("Origin", "")
-            host = self.headers.get("Host", "")
             # Fly.io's proxy strips Sec-Fetch-* headers, so we cannot rely on
             # Sec-Fetch-Site for same-origin enforcement. Matching Origin against
             # Host is sufficient: the browser always sends Origin on cross-origin
             # POST requests, and same-origin fetches match the page's host.
             # /api/run is unauthenticated (deterministic pipeline, no secrets).
-            same_origin_browser = (
-                self.path == "/api/chat"
-                and bool(host)
-                and origin in {f"https://{host}", f"http://{host}"}
-            )
-            if self.path == "/api/chat" and not same_origin_browser:
+            if self.path in browser_paths and not self._is_same_origin():
                 self._send(401, b'{"error":"same-origin browser request required"}', "application/json")
                 return
 
@@ -993,6 +1371,38 @@ def _make_handler(page: str):
             if not isinstance(payload, dict):
                 self._send(400, b'{"error":"request body must be a JSON object"}', "application/json")
                 return
+
+            if self.path in {"/api/session/heartbeat", "/api/session/end"}:
+                session_id = payload.get("session_id", "")
+                if not isinstance(session_id, str) or not session_id or len(session_id) > 200:
+                    self._send(400, b'{"error":"valid session_id is required"}', "application/json")
+                    return
+                try:
+                    result = asyncio.run(
+                        _sprite_session_lease(session_id, release=self.path == "/api/session/end")
+                    )
+                    self._send(200, json.dumps(result).encode(), "application/json; charset=utf-8")
+                except Exception as exc:
+                    self._send(502, json.dumps({"error": str(exc)}).encode(), "application/json; charset=utf-8")
+                return
+
+            if self.path == "/api/workspace/write":
+                session_id = payload.get("session_id", "")
+                relative_path = payload.get("path", "")
+                content = payload.get("content", "")
+                if not isinstance(session_id, str) or not session_id or len(session_id) > 200:
+                    self._send(400, b'{"error":"valid session_id is required"}', "application/json")
+                    return
+                try:
+                    awaitable = _write_sprite_workspace_file(session_id, relative_path, content)
+                    asyncio.run(awaitable)
+                    self._send(200, json.dumps({"ok": True, "path": relative_path}).encode(), "application/json; charset=utf-8")
+                except (ValueError, TypeError) as exc:
+                    self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json; charset=utf-8")
+                except Exception as exc:
+                    self._send(502, json.dumps({"error": str(exc)}).encode(), "application/json; charset=utf-8")
+                return
+
             message = str(payload.get("message", payload.get("idea", ""))).strip()
             if not message:
                 self._send(400, b'{"error":"message is required"}', "application/json")
@@ -1087,7 +1497,9 @@ def _serve_deterministic(host: str, port: int) -> int:
     """Serve the browser chat and authenticated JSON API over the pipeline."""
     from http.server import ThreadingHTTPServer
 
-    server = ThreadingHTTPServer((host, port), _make_handler(_CHAT_PAGE))
+    index_path = Path(__file__).resolve().parent / "static" / "index.html"
+    page = index_path.read_text(encoding="utf-8") if index_path.is_file() else _CHAT_PAGE
+    server = ThreadingHTTPServer((host, port), _make_handler(page))
     print(f"ReuseCode web service running at http://{host}:{port} (Ctrl+C to stop)")
     try:
         server.serve_forever()
@@ -1438,6 +1850,22 @@ def build_parser() -> argparse.ArgumentParser:
     code_agent.add_argument("--sprite", default=None, help="pin the Sprite name (default: pydantic-ai-*)")
     code_agent.add_argument("--working-dir", default=None, help="project dir inside the Sprite (default: /home/sprite/project)")
     code_agent.add_argument("--no-sub-agents", action="store_true", help="disable Coder() sub-agents")
+    code_agent.add_argument(
+        "--desktop", action="store_true",
+        help="give the Sprite a desktop and enable the ComputerUse capability (REUSECODE_COMPUTER_USE=1)",
+    )
+    code_agent.add_argument(
+        "--capabilities", default=None,
+        help=(
+            "comma-separated harness capabilities to enable "
+            "(current_time,detect_loops,report_tool_errors,tool_output_limits,planning); "
+            "'none' disables all (REUSECODE_AGENT_CAPABILITIES)"
+        ),
+    )
+    code_agent.add_argument(
+        "--no-research-tools", action="store_true",
+        help="disable the ReuseCode research tools on the coding agent",
+    )
     code_agent.add_argument("--public-url", action="store_true", help="make the Sprite URL publicly accessible (no auth)")
     code_agent.add_argument("--json", action="store_true", help="emit the turn result as JSON")
     code_agent.set_defaults(func=_cmd_code_agent)
@@ -1474,18 +1902,18 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoint_sub = sprite_sub.add_parser(
         "checkpoint", help="snapshot / restore the Sprite filesystem"
     )
-    checkpoint_sub = checkpoint_sub.add_subparsers(dest="checkpoint_command", required=True)
+    checkpoint_commands = checkpoint_sub.add_subparsers(dest="checkpoint_command", required=True)
 
-    ckpt_create = checkpoint_sub.add_parser("create", help="create a filesystem checkpoint")
+    ckpt_create = checkpoint_commands.add_parser("create", help="create a filesystem checkpoint")
     ckpt_create.add_argument("--name", default=None)
     ckpt_create.add_argument("--comment", default="", help="checkpoint comment")
     ckpt_create.set_defaults(func=_cmd_sprite_checkpoint_create)
 
-    ckpt_list = checkpoint_sub.add_parser("list", help="list checkpoints")
+    ckpt_list = checkpoint_commands.add_parser("list", help="list checkpoints")
     ckpt_list.add_argument("--name", default=None)
     ckpt_list.set_defaults(func=_cmd_sprite_checkpoint_list)
 
-    ckpt_restore = checkpoint_sub.add_parser(
+    ckpt_restore = checkpoint_commands.add_parser(
         "restore", help="roll the filesystem back to a checkpoint (destructive)"
     )
     ckpt_restore.add_argument("checkpoint_id", help="checkpoint id (or 'latest')")
