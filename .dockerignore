@@ -18,3 +18,11 @@ work/
 *credential*
 *credentials*
 *secret*
+
+# Type-checker / linter caches
+.mypy_cache
+.ruff_cache
+
+# Frontend deps and build output (rebuilt in the frontend stage)
+frontend/node_modules
+frontend/dist
