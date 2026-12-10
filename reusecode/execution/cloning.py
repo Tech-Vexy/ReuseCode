@@ -12,6 +12,7 @@ Two paths:
 
 from __future__ import annotations
 
+import base64
 import re
 import shutil
 from pathlib import Path
@@ -62,10 +63,17 @@ def _git_env(token: str | None, host: str) -> dict[str, str]:
     """Inject an auth header via env so the token never reaches argv."""
     if not token:
         return {}
+    if host == "bitbucket.org":
+        # Bitbucket git-over-HTTPS uses Basic auth: access tokens and app
+        # passwords authenticate as the literal username "x-token-auth".
+        credentials = base64.b64encode(f"x-token-auth:{token}".encode()).decode()
+        auth = f"Basic {credentials}"
+    else:
+        auth = f"Bearer {token}"
     return {
         "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
-        "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {token}",
+        "GIT_CONFIG_VALUE_0": f"Authorization: {auth}",
     }
 
 

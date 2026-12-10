@@ -38,3 +38,4 @@ work/
 
 # Frontend dependencies
 frontend/node_modules/
+forge/node_modules/

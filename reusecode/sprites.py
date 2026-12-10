@@ -383,6 +383,54 @@ class SpritesClient:
             "PUT", f"/v1/sprites/{name}", json={"url_settings": {"auth": auth}}
         )
 
+    # -- services -------------------------------------------------------------
+    # Sprite services are registered commands the platform restarts whenever
+    # the Sprite wakes, so they survive hibernation - unlike bare `exec`
+    # processes, which are killed when the Sprite sleeps.
+    async def upsert_service(
+        self,
+        name: str,
+        service_name: str,
+        *,
+        cmd: str,
+        args: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        http_port: int | None = None,
+        cwd: str | None = None,
+    ) -> None:
+        """Create or update a Sprite service (PUT is idempotent)."""
+        body: dict[str, Any] = {"cmd": cmd}
+        if args:
+            body["args"] = list(args)
+        if env:
+            body["env"] = dict(env)
+        if http_port is not None:
+            body["http_port"] = http_port
+        if cwd:
+            body["dir"] = cwd
+        # The endpoint answers with an NDJSON event stream; the registration
+        # itself is complete once the request returns.
+        await self._request(
+            "PUT",
+            f"/v1/sprites/{name}/services/{_quote(service_name)}",
+            json=body,
+        )
+
+    async def start_service(self, name: str, service_name: str) -> None:
+        """Start a registered service (no-op-ish if already running)."""
+        await self._request(
+            "POST",
+            f"/v1/sprites/{name}/services/{_quote(service_name)}/start",
+        )
+
+    async def list_services(self, name: str) -> list[dict[str, Any]]:
+        """List configured services and their current state."""
+        resp = await self._request("GET", f"/v1/sprites/{name}/services")
+        data = resp.json()
+        if isinstance(data, dict):
+            data = data.get("services", [])
+        return list(data or [])
+
     async def restore_checkpoint(self, name: str, checkpoint_id: str) -> None:
         """Roll the Sprite filesystem back to a checkpoint (destructive)."""
         await self._request(

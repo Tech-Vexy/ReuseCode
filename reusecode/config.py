@@ -137,6 +137,40 @@ class Settings(BaseModel):
     )
     git_user_agent: str = "reusecode/0.1"
 
+    # --- Bitbucket connector ----------------------------------------------
+    # Base URL of the Sprites Bitbucket Connector gateway (should point at the
+    # proxied /2.0 API root). When the connector is configured, Bitbucket
+    # requests are proxied through this gateway; the gateway holds the
+    # credential, so `bitbucket_token` may legitimately be empty.
+    bitbucket_gateway_url: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_BITBUCKET_GATEWAY_URL", "").strip()
+    )
+    # Optional Bitbucket access token, used only for direct api.bitbucket.org
+    # calls (local development). Never persisted.
+    bitbucket_token: str | None = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_BITBUCKET_TOKEN") or None
+    )
+    bitbucket_api_base: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_BITBUCKET_API_BASE", "https://api.bitbucket.org/2.0")
+    )
+    # Comma-separated Bitbucket workspace slugs to scope repository search to
+    # ("reuse internal code first"). Bitbucket has no global public-repo
+    # search, so workspace scoping is the supported discovery path; public
+    # discovery goes through web search instead.
+    bitbucket_workspaces: str = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_BITBUCKET_WORKSPACES", "").strip()
+    )
+
+    # --- MCP server ---------------------------------------------------------
+    # Shared bearer token for `reusecode mcp --transport http`. The server
+    # refuses to start without it; clients present it as
+    # ``X-ReuseCode-Token`` (or ``Authorization: Bearer``). The Fly web app's
+    # /mcp pass-through injects it server-side so the Sprite URL token and
+    # this token never collide on the Authorization header.
+    mcp_token: str | None = Field(
+        default_factory=lambda: os.environ.get("REUSECODE_MCP_TOKEN") or None
+    )
+
     # --- Networking --------------------------------------------------------
     request_timeout: float = Field(default_factory=lambda: _env_float("REUSECODE_REQUEST_TIMEOUT", 20.0))
     max_retries: int = Field(default_factory=lambda: _env_int("REUSECODE_MAX_RETRIES", 3))
@@ -413,6 +447,8 @@ class Settings(BaseModel):
         """Return a loggable view of the settings with secrets removed."""
         secret_fields = {
             "github_token",
+            "bitbucket_token",
+            "mcp_token",
             "sprite_token",
             "llm_api_key",
             "fly_api_token",

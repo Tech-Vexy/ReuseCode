@@ -1,0 +1,193 @@
+# ReuseCode Forge app — Codegeist 2025.
+#
+# Exposes the Sprite-hosted ReuseCode pipeline to Rovo (rovo:mcp tools +
+# rovo:skill) and embeds a Jira issue panel that reads an issue, runs the
+# reuse analysis, and comments the verdict back.
+#
+# Deploy:
+#   cd forge && npm install
+#   forge login && forge register   # writes app.id below
+#   forge variables set --encrypt REUSECODE_MCP_TOKEN <token>
+#   forge deploy
+
+modules:
+  rovo:mcp:
+    - key: reusecode-mcp
+      name: ReuseCode
+      tools:
+        - start-reuse-check
+        - reuse-check-status
+        - search-repos
+        - inspect-repo
+        - score-repo
+        - repo-info
+
+  rovo:skill:
+    - key: reuse-research
+      source:
+        dir: ./skills/reuse-research
+      dependencies:
+        tools:
+          - search-repos
+          - inspect-repo
+          - score-repo
+          - repo-info
+          - start-reuse-check
+          - reuse-check-status
+
+  action:
+    - key: start-reuse-check
+      name: Start a reuse check
+      function: reusecode
+      actionVerb: CREATE
+      description: >
+        Start a reuse-first analysis of a software idea and return a verdict
+        (Use, Fork, Combine, Build). Returns a job id immediately; poll
+        reuse-check-status for the result.
+      inputs:
+        idea:
+          title: Idea
+          type: string
+          required: true
+          description: >
+            The software idea or feature to analyse, in plain language. A Jira
+            issue summary plus description works well.
+    - key: reuse-check-status
+      name: Get reuse check status
+      function: reusecode-status
+      actionVerb: GET
+      description: >
+        Get the status of a reuse check started with start-reuse-check. While
+        running it returns status "running"; when finished it returns the
+        verdict, recommended foundation repository, and top candidates.
+      inputs:
+        job_id:
+          title: Job ID
+          type: string
+          required: true
+          description: The job id returned by start-reuse-check.
+    - key: search-repos
+      name: Search for reusable repositories
+      function: reusecode-search
+      actionVerb: GET
+      description: >
+        Decompose an idea into requirements and discover candidate open-source
+        repositories on GitHub and Bitbucket that may already implement it.
+      inputs:
+        idea:
+          title: Idea
+          type: string
+          required: true
+          description: The software idea to research.
+    - key: inspect-repo
+      name: Inspect a repository
+      function: reusecode-inspect
+      actionVerb: GET
+      description: >
+        Inspect a candidate repository's structure, languages, licence and key
+        files to judge how much of the idea it already covers.
+      inputs:
+        full_name:
+          title: Repository
+          type: string
+          required: true
+          description: Repository name, e.g. "owner/repo" or "bitbucket:workspace/repo".
+        idea:
+          title: Idea
+          type: string
+          required: false
+          description: Optional idea context to focus the inspection.
+        deep:
+          title: Deep inspection
+          type: boolean
+          required: false
+          description: Read targeted source files, not just structure.
+    - key: score-repo
+      name: Score a repository for reuse
+      function: reusecode-score
+      actionVerb: GET
+      description: >
+        Score a repository's feature coverage and suitability for an idea,
+        including a verdict (Use, Fork, Combine, Build) and score breakdown.
+      inputs:
+        full_name:
+          title: Repository
+          type: string
+          required: true
+          description: Repository name, e.g. "owner/repo".
+        idea:
+          title: Idea
+          type: string
+          required: false
+          description: The idea the repository is scored against.
+    - key: repo-info
+      name: Get repository info
+      function: reusecode-info
+      actionVerb: GET
+      description: >
+        Fetch a repository's metadata — language, licence, activity and last
+        commit — as a fast single lookup.
+      inputs:
+        full_name:
+          title: Repository
+          type: string
+          required: true
+          description: Repository name, e.g. "owner/repo".
+
+  jira:issuePanel:
+    - key: reusecode-panel
+      resource: reusecode-ui
+      resolver:
+        function: issue-panel
+      title: ReuseCode
+      icon: resource:reusecode-icon
+
+  function:
+    - key: reusecode
+      handler: index.startReuseCheck
+    - key: reusecode-status
+      handler: index.reuseCheckStatus
+    - key: reusecode-search
+      handler: index.searchRepos
+    - key: reusecode-inspect
+      handler: index.inspectRepo
+    - key: reusecode-score
+      handler: index.scoreRepo
+    - key: reusecode-info
+      handler: index.repoInfo
+    - key: issue-panel
+      handler: issue-panel.handler
+
+resources:
+  - key: reusecode-ui
+    path: ./ui
+  - key: reusecode-icon
+    path: ./resources/icon.svg
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:comment:jira
+    - write:comment:jira
+  external:
+    fetch:
+      backend:
+        # The Fly app's authenticated /mcp pass-through to the Sprite.
+        - address: https://reusecode.fly.dev
+
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  rovo:
+    tag: reuse
+    description: >
+      Reuse-first code discovery: check if open source already implements an
+      idea.
+    keywords:
+      - code-reuse
+      - open-source
+      - jira-analysis
+  id: ari:cloud:ecosystem::app/6430d884-aac8-4348-b72e-3f84ae360844

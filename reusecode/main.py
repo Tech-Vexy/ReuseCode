@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -21,6 +22,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 from collections.abc import Iterable
 from datetime import UTC
 from pathlib import Path
@@ -295,6 +297,69 @@ async def _push_source(client, name: str, remote: str):
     return result
 
 
+_MCP_SERVICE_NAME = "reusecode-mcp"
+_MCP_PORT = 8080
+
+
+async def _ensure_sprite_mcp(client, settings, remote: str | None = None) -> dict:
+    """Register the ReuseCode MCP server as a Sprite service.
+
+    Services are restarted by the platform whenever the Sprite wakes, so the
+    MCP endpoint survives hibernation (unlike a bare ``exec`` process). The
+    Sprite URL stays private (``sprite`` auth): the Fly web app's ``/mcp``
+    pass-through supplies the Sprites bearer token server-side, and the MCP
+    bearer token travels in ``X-ReuseCode-Token`` so the two never collide on
+    ``Authorization``.
+
+    Requires ``REUSECODE_MCP_TOKEN``; without it the service is not created
+    (the HTTP server refuses to run unauthenticated anyway).
+    """
+    from .sprites import SpritesError
+
+    name = settings.sprite_name
+    remote = remote or settings.sprite_remote_dir
+    info: dict = {"service": _MCP_SERVICE_NAME, "enabled": bool(settings.mcp_token)}
+    if not settings.mcp_token:
+        info["detail"] = "REUSECODE_MCP_TOKEN is not set; MCP service not started"
+        return info
+
+    # The service command needs the project venv; the bootstrap is a cheap
+    # no-op when the dependency stamp is unchanged.
+    boot = await client.exec(
+        name, ["bash", "-c", _sprite_bootstrap(remote) + "true"], timeout=900
+    )
+    if not boot.ok:
+        raise SpritesError(
+            f"Sprite bootstrap failed before MCP setup: {(boot.stderr or boot.stdout)[-400:]}"
+        )
+
+    env = {
+        "REUSECODE_MCP_TOKEN": settings.mcp_token,
+        "REUSECODE_ROOT": "/work/mcp",
+        "REUSECODE_OFFLINE": "0",
+        **_llm_env(settings),
+    }
+    await client.upsert_service(
+        name,
+        _MCP_SERVICE_NAME,
+        cmd=f"{remote}/.venv/bin/reusecode",
+        args=["mcp", "--transport", "http", "--host", "0.0.0.0", "--port", str(_MCP_PORT)],
+        env=env,
+        http_port=_MCP_PORT,
+        cwd=remote,
+    )
+    try:
+        await client.start_service(name, _MCP_SERVICE_NAME)
+    except SpritesError:
+        pass  # already running
+    await client.set_url_auth(name, "sprite")
+
+    sprite = await client.get_sprite(name)
+    info["url"] = (sprite.url if sprite else "") or ""
+    info["mcp_path"] = "/mcp"
+    return info
+
+
 def _session_slug(session_id: str) -> str:
     """Sanitize a client session id into a safe workspace directory name."""
     slug = re.sub(r"[^A-Za-z0-9_-]", "", session_id or "")[:64]
@@ -537,16 +602,87 @@ async def _warm_sprite() -> dict:
     try:
         info = await client.ensure_sprite(settings.sprite_name)
         result = await client.exec(settings.sprite_name, ["true"], timeout=90)
-        return {
+        out = {
             "ok": result.ok,
             "sprite": info.name,
             "status": info.status,
             "url": info.url or "",
         }
+        # Best-effort: keep the MCP service registered so /mcp stays warm.
+        # Skipped silently when REUSECODE_MCP_TOKEN is not configured.
+        if settings.mcp_token:
+            try:
+                pushed = await _push_source(client, settings.sprite_name, settings.sprite_remote_dir)
+                if pushed.ok:
+                    out["mcp"] = await _ensure_sprite_mcp(client, settings)
+            except Exception:
+                pass
+        return out
     except SpritesError:
         raise
     finally:
         await client.aclose()
+
+
+_MCP_UPSTREAM_CACHE: dict = {"url": "", "at": 0.0}
+_MCP_UPSTREAM_TTL = 300.0
+
+
+async def _sprite_mcp_upstream() -> str:
+    """Return the Sprite-hosted MCP endpoint URL (cached briefly).
+
+    The Sprite URL is private (``sprite`` auth), so callers must also send
+    ``Authorization: Bearer <sprite token>``; the MCP bearer token goes in
+    ``X-ReuseCode-Token``.
+    """
+    from .sprites import SpritesError
+
+    now = time.monotonic()
+    if _MCP_UPSTREAM_CACHE["url"] and now - _MCP_UPSTREAM_CACHE["at"] < _MCP_UPSTREAM_TTL:
+        return _MCP_UPSTREAM_CACHE["url"]
+
+    settings = Settings.from_env()
+    client = _sprites_client()
+    try:
+        info = await client.ensure_sprite(settings.sprite_name)
+    finally:
+        await client.aclose()
+    base = (info.url or "").rstrip("/")
+    if not base:
+        raise SpritesError(f"Sprite {settings.sprite_name} has no URL; is the MCP service deployed?")
+    upstream = f"{base}/mcp"
+    _MCP_UPSTREAM_CACHE.update({"url": upstream, "at": now})
+    return upstream
+
+
+async def _proxy_mcp_request(method: str, path: str, body: bytes | None) -> tuple[int, str, bytes]:
+    """Forward an MCP request to the Sprite service, injecting server-side tokens.
+
+    Client -> Fly: ``Authorization: Bearer <REUSECODE_MCP_TOKEN>`` (checked by
+    the caller). Fly -> Sprite: ``Authorization: Bearer <sprite token>`` for
+    URL auth plus ``X-ReuseCode-Token: <REUSECODE_MCP_TOKEN>`` for the MCP
+    middleware, so neither secret is exposed to the client.
+    """
+    import httpx
+
+    from .sprites import resolve_sprite_token
+
+    settings = Settings.from_env()
+    upstream = await _sprite_mcp_upstream()
+    if "?" in path:
+        upstream += "?" + path.split("?", 1)[1]
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "X-ReuseCode-Token": settings.mcp_token or "",
+    }
+    sprite_token = resolve_sprite_token()
+    if sprite_token:
+        headers["Authorization"] = f"Bearer {sprite_token}"
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    async with httpx.AsyncClient(timeout=1800.0, follow_redirects=False) as client:
+        resp = await client.request(method, upstream, content=body, headers=headers)
+    return resp.status_code, resp.headers.get("content-type", "application/json"), resp.content
 
 
 def _sprite_project_root(session_id: str) -> str:
@@ -1126,6 +1262,34 @@ def _make_handler(page: str):
             self.end_headers()
             self.wfile.write(body)
 
+        def _mcp_proxy(self, method: str) -> None:
+            """Authenticated pass-through to the Sprite-hosted MCP endpoint."""
+            settings = Settings.from_env()
+            token = settings.mcp_token
+            if not token:
+                self._send(503, b'{"error":"MCP is not configured (REUSECODE_MCP_TOKEN unset)"}', "application/json")
+                return
+            auth = self.headers.get("Authorization", "")
+            if not hmac.compare_digest(auth, f"Bearer {token}"):
+                self._send(401, b'{"error":"bearer token required"}', "application/json")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                length = 0
+            if length > 5_000_000:
+                self._send(413, b'{"error":"request too large"}', "application/json")
+                return
+            body = self.rfile.read(length) if length else None
+            try:
+                status, content_type, payload = asyncio.run(
+                    _proxy_mcp_request(method, self.path, body)
+                )
+            except Exception as exc:
+                self._send(502, json.dumps({"error": str(exc)}).encode(), "application/json")
+                return
+            self._send(status, payload, content_type.split(";", 1)[0] or "application/json")
+
         def _is_same_origin(self) -> bool:
             host = self.headers.get("Host", "")
             origin = self.headers.get("Origin", "")
@@ -1335,10 +1499,16 @@ def _make_handler(page: str):
                 except Exception as exc:
                     body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
                     self._send(502, body, "application/json; charset=utf-8")
+            elif path == "/mcp" or path.startswith("/mcp/"):
+                self._mcp_proxy("GET")
             else:
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self) -> None:  # noqa: N802
+            post_path = self.path.split("?", 1)[0]
+            if post_path == "/mcp" or post_path.startswith("/mcp/"):
+                self._mcp_proxy("POST")
+                return
             browser_paths = {
                 "/api/chat", "/api/workspace/write", "/api/session/heartbeat", "/api/session/end"
             }
@@ -1487,6 +1657,13 @@ def _make_handler(page: str):
             except Exception as exc:  # surface pipeline failures to the UI
                 _sse({"stage": "error", "message": str(exc)})
 
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/mcp" or path.startswith("/mcp/"):
+                self._mcp_proxy("DELETE")
+            else:
+                self._send(404, b"not found", "text/plain")
+
         def log_message(self, *args: object) -> None:  # keep the console quiet
             return
 
@@ -1507,6 +1684,19 @@ def _serve_deterministic(host: str, port: int) -> int:
         pass
     finally:
         server.server_close()
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """Serve the ReuseCode pipeline over MCP (typically inside a Sprite)."""
+    from .mcp_server import run_server
+
+    run_server(
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        offline=args.offline,
+    )
     return 0
 
 
@@ -1773,6 +1963,45 @@ def _cmd_sprite_run(args: argparse.Namespace) -> int:
     return asyncio.run(_run())
 
 
+def _cmd_sprite_mcp(args: argparse.Namespace) -> int:
+    """Deploy the ReuseCode MCP server into the Sprite as a persistent service.
+
+    Registers ``reusecode-mcp`` via the Sprites services API so the endpoint
+    is restarted whenever the Sprite wakes, keeps the Sprite URL private
+    (``sprite`` auth), and prints the public ``/mcp`` path on the Fly app.
+    """
+    from .sprites import SpritesError
+
+    settings = _settings()
+    client = _sprites_client()
+    name = args.name or settings.sprite_name
+    remote = args.remote or settings.sprite_remote_dir
+
+    async def _deploy() -> int:
+        try:
+            info = await client.ensure_sprite(name)
+            print(f"[sprite] {info.name} status={info.status} url={info.url or '-'}")
+            pushed = await _push_source(client, name, remote)
+            if not pushed.ok:
+                raise SpritesError(f"could not sync ReuseCode to Sprite {name}: {pushed.stderr or pushed.raw}")
+            result = await _ensure_sprite_mcp(client, settings, remote)
+            print(json.dumps(result, indent=2))
+            if not result.get("enabled"):
+                print(
+                    "[sprite] MCP disabled: set REUSECODE_MCP_TOKEN (Fly secret) and re-run.",
+                    file=sys.stderr,
+                )
+                return 1
+            return 0
+        except SpritesError as exc:
+            print(f"[sprite] error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            await client.aclose()
+
+    return asyncio.run(_deploy())
+
+
 def _cmd_sprite_destroy(args: argparse.Namespace) -> int:
     """Delete the Sprite so it stops billing.
 
@@ -1831,6 +2060,16 @@ def build_parser() -> argparse.ArgumentParser:
     experiment.add_argument("--root", default=None, help="workspace root (default: /work)")
     experiment.add_argument("--json", action="store_true", help="emit the raw experiment results as JSON")
     experiment.set_defaults(func=_cmd_experiment)
+
+    mcp_cmd = sub.add_parser(
+        "mcp",
+        help="serve the ReuseCode pipeline as an MCP server (run inside a Sprite)",
+    )
+    mcp_cmd.add_argument("--transport", choices=["http", "stdio"], default="http")
+    mcp_cmd.add_argument("--host", default="127.0.0.1")
+    mcp_cmd.add_argument("--port", type=int, default=8080)
+    mcp_cmd.add_argument("--offline", action="store_true", help="use bundled fixtures instead of live connectors")
+    mcp_cmd.set_defaults(func=_cmd_mcp)
 
     web = sub.add_parser("web", help="start the idea intake web chat")
     web.add_argument("--host", default="0.0.0.0")
@@ -1895,6 +2134,13 @@ def build_parser() -> argparse.ArgumentParser:
     execp.add_argument("--env", action="append", default=[], help="KEY=VALUE, repeatable")
     execp.add_argument("--timeout", type=float, default=300.0)
     execp.set_defaults(func=_cmd_sprite_exec)
+
+    mcp_svc = sprite_sub.add_parser(
+        "mcp", help="deploy the ReuseCode MCP server into the Sprite as a persistent service"
+    )
+    mcp_svc.add_argument("--name", default=None)
+    mcp_svc.add_argument("--remote", default=None, help="remote dir (default: /work/reusecode)")
+    mcp_svc.set_defaults(func=_cmd_sprite_mcp)
 
     gateway = sprite_sub.add_parser("gateway", help="list connectors granted to Sprites")
     gateway.set_defaults(func=_cmd_sprite_gateway)

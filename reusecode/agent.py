@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings, WorkspacePaths
-from .connectors.github import ConnectorStatus, GitHubConnector, build_connector
+from .connectors.composite import build_connector
+from .connectors.github import ConnectorStatus, RepoConnector
 from .discovery.inspection import shallow_inspect, targeted_inspect
 from .discovery.metadata import fetch_many
 from .discovery.search import apply_requirements, decompose_idea, discover
@@ -164,13 +165,13 @@ class ReuseCodeAgent:
         settings: Settings | None = None,
         *,
         paths: WorkspacePaths | None = None,
-        connector: GitHubConnector | None = None,
+        connector: RepoConnector | None = None,
         store: MemoryStore | None = None,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.paths = paths or WorkspacePaths()
         self.paths.ensure()
-        self.connector: GitHubConnector = connector or build_connector(self.settings)
+        self.connector: RepoConnector = connector or build_connector(self.settings)
         self.store = store or MemoryStore(self.paths)
         self.usage = UsageTracker()
 
@@ -300,6 +301,11 @@ class ReuseCodeAgent:
         reset_dir(target)
         if self.settings.offline:
             return materialize_fixture(full_name, target)
+        provider, _, bare_name = full_name.partition(":")
+        if provider == "bitbucket":
+            return clone_repository(
+                bare_name, target, self.settings, host="bitbucket.org", token=self.settings.bitbucket_token
+            )
         return clone_repository(full_name, target, self.settings, token=self.settings.github_token)
 
     def run_project(self, command: list[str], cwd: str | Path) -> CommandResult:

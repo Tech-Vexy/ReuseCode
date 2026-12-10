@@ -451,6 +451,27 @@ started with `sprite exec` directly is not a persistent service: it stops when
 the Sprite hibernates. Use `sprite config update --url-auth public` if the URL
 should be reachable without Sprite authentication; the default is private.
 
+### MCP server inside the Sprite
+
+ReuseCode can expose its pipeline as an
+[MCP](https://modelcontextprotocol.io) server so external agents (IDEs, Forge
+apps, chat clients) can call `define_requirements`, `search_repos`,
+`inspect_repo`, `score_repo`, `check_reuse` (full pipeline, no implement step)
+and `generate_report`. The server runs **inside** the Sprite — registered as a
+Sprite *service*, so the platform restarts it whenever the Sprite wakes and it
+survives hibernation.
+
+```bash
+fly secrets set REUSECODE_MCP_TOKEN="<random-token>"   # required; server refuses http without it
+reusecode sprite mcp                                 # push source + register the service
+```
+
+Clients then call `POST https://<app>.fly.dev/mcp` with
+`Authorization: Bearer <REUSECODE_MCP_TOKEN>`. The Fly app proxies to the
+Sprite URL server-side: the Sprites bearer token (private URL auth) and the MCP
+token (`X-ReuseCode-Token`) are injected there, so neither secret reaches the
+client. For local use, `reusecode mcp --transport stdio` needs no token.
+
 ### Coding agent — pydantic-ai-harness + SpritesSandbox
 
 `reusecode code-agent` is a second agent mode, built on the official

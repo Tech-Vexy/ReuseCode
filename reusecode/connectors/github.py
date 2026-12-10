@@ -43,6 +43,7 @@ __all__ = [
     "ConnectorError",
     "ConnectorStatus",
     "GitHubConnector",
+    "RepoConnector",
     "SpritesGitHubConnector",
     "FixtureGitHubConnector",
     "build_connector",
@@ -76,8 +77,13 @@ class ConnectorStatus(BaseModel):
 
 
 @runtime_checkable
-class GitHubConnector(Protocol):
-    """The minimal GitHub surface ReuseCode depends on."""
+class RepoConnector(Protocol):
+    """The minimal repository-hosting surface ReuseCode depends on.
+
+    Implemented by the GitHub backend, the Bitbucket backend (which translates
+    Bitbucket responses into this GitHub-shaped contract) and the composite
+    multi-provider connector.
+    """
 
     name: str
 
@@ -94,6 +100,11 @@ class GitHubConnector(Protocol):
     async def list_releases(self, full_name: str, per_page: int = 3) -> list[dict[str, Any]]: ...
 
     async def get_commit_sha(self, full_name: str, ref: str) -> str | None: ...
+
+
+# Backward-compatible alias: the protocol was GitHub-specific before the
+# Bitbucket connector generalized it.
+GitHubConnector = RepoConnector
 
 
 def parse_repo_metadata(payload: dict[str, Any]) -> RepoMetadata:
@@ -459,8 +470,13 @@ def _is_qualifier(term: str) -> bool:
     return term in {"in", "stars", "language", "pushed", "topic", "license", "sort", ">", "<"} or term.isdigit()
 
 
-def build_connector(settings: Settings) -> GitHubConnector:
-    """Return the appropriate backend for the current settings."""
+def build_connector(settings: Settings) -> RepoConnector:
+    """Return the GitHub-only backend for the current settings.
+
+    Prefer :func:`reusecode.connectors.composite.build_connector`, which fans
+    out across providers; this remains for callers that explicitly want the
+    GitHub backend alone.
+    """
     if settings.offline:
         return FixtureGitHubConnector()
     return SpritesGitHubConnector(settings)

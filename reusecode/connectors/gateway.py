@@ -138,6 +138,17 @@ async def discover_gemini_gateway(client: httpx.AsyncClient | None = None) -> st
     return await discover_connector_gateway("gemini", client=client)
 
 
+async def discover_bitbucket_gateway(client: httpx.AsyncClient | None = None) -> str | None:
+    """Discover the Bitbucket connector's gateway URL from inside a Sprite.
+
+    Returns ``None`` when not running inside a Sprite or when the Bitbucket
+    connector is not granted to this Sprite's access policy — in which case
+    callers should fall back to ``REUSECODE_BITBUCKET_GATEWAY_URL`` or
+    ``REUSECODE_BITBUCKET_TOKEN``.
+    """
+    return await discover_connector_gateway("bitbucket", client=client)
+
+
 async def discover_tavily_gateway(client: httpx.AsyncClient | None = None) -> str | None:
     """Discover the Tavily connector's gateway URL from inside a Sprite.
 
